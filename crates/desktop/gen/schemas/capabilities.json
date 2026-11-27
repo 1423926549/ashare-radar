@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default desktop capabilities for main workbench and mini ticker","local":true,"windows":["main","mini"],"permissions":["core:default","core:window:default","core:window:allow-start-dragging","notification:default","updater:default","process:default"]}}

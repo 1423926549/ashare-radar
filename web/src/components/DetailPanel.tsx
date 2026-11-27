@@ -1,0 +1,588 @@
+import { useState } from "react";
+import type { AlertRule, Holding, IntradayPoint, StockQuote } from "../types";
+import {
+  DIMENSION_LABELS,
+  SEVERITY_LABELS,
+  TRIGGER_MODE_LABELS,
+  formatCurrency,
+  formatFlowYuan,
+  formatValueMask,
+  signNum,
+} from "../utils";
+
+interface DetailPanelProps {
+  quote?: StockQuote;
+  intraday: IntradayPoint[];
+  holding?: Holding;
+  rules: AlertRule[];
+  privacyMask: boolean;
+  onSaveHolding: (symbol: string, cost: number, shares: number, trailingStopPct: number) => Promise<void>;
+  onDeleteHolding: (symbol: string) => Promise<void>;
+  onToggleRule: (id: string) => Promise<void>;
+  onDeleteRule: (id: string) => Promise<void>;
+  onOpenNewRule: (symbol: string) => void;
+  onEditRule: (rule: AlertRule) => void;
+}
+
+function timeToTradingMinute(hhmm: string): number {
+  const parts = hhmm.split(":");
+  if (parts.length < 2) return 0;
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return 0;
+  const total = h * 60 + m;
+  const amStart = 9 * 60 + 30;
+  const amEnd = 11 * 60 + 30;
+  const pmStart = 13 * 60;
+  const pmEnd = 15 * 60;
+  if (total <= amStart) return 0;
+  if (total <= amEnd) return total - amStart;
+  if (total < pmStart) return 120;
+  if (total <= pmEnd) return 120 + (total - pmStart);
+  return 240;
+}
+
+function IntradayChart({
+  quote,
+  points,
+  onHoverPoint,
+}: {
+  quote: StockQuote;
+  points: IntradayPoint[];
+  onHoverPoint: (pt: IntradayPoint | null) => void;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const W = 580;
+  const H = 192;
+  const padL = 8;
+  const padR = 108;
+  const padT = 14;
+  const padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  if (points.length === 0) {
+    return (
+      <div
+        className="muted"
+        style={{
+          height: 168,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          fontSize: 12,
+        }}
+      >
+        正在加载今日分时数据...
+      </div>
+    );
+  }
+
+  const prev = quote.prev_close > 0 ? quote.prev_close : points[0].price;
+  const prices = points.map((p) => p.price);
+  const avgs = points.map((p) => (p.avg_price > 0 ? p.avg_price : p.price));
+
+  const maxDev =
+    Math.max(
+      ...prices.map((p) => Math.abs(p - prev)),
+      ...avgs.map((a) => Math.abs(a - prev)),
+      prev * 0.005
+    ) * 1.12;
+  const yMax = prev + maxDev;
+  const yMin = prev - maxDev;
+  const span = Math.max(yMax - yMin, 0.001);
+
+  const slots = points.map((p) => timeToTradingMinute(p.time));
+  const toXBySlot = (slot: number) => padL + (slot / 240) * plotW;
+  const toY = (v: number) => padT + plotH - ((v - yMin) / span) * plotH;
+
+  const coords = points.map((p, i) => ({
+    x: toXBySlot(slots[i]),
+    y: toY(p.price),
+    avgY: toY(avgs[i]),
+  }));
+
+  const pricePts = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+  const avgPts = coords.map((c) => `${c.x.toFixed(1)},${c.avgY.toFixed(1)}`).join(" ");
+  const firstX = coords[0].x.toFixed(1);
+  const lastCoord = coords[coords.length - 1];
+  const areaPts = `${firstX},${padT + plotH} ${pricePts} ${lastCoord.x.toFixed(1)},${padT + plotH}`;
+
+  const midY = toY(prev);
+  const dec = quote.decimals;
+  const maxPct = ((yMax - prev) / prev) * 100;
+  const minPct = ((yMin - prev) / prev) * 100;
+  const isUp = quote.price >= prev;
+  const lineColor = isUp ? "var(--up)" : "var(--down)";
+
+  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const svgX = ((e.clientX - rect.left) / rect.width) * W;
+    if (svgX < padL || svgX > padL + plotW) {
+      setHoverIdx(null);
+      onHoverPoint(null);
+      return;
+    }
+    let best = 0;
+    let bestDist = Infinity;
+    coords.forEach((c, i) => {
+      const d = Math.abs(c.x - svgX);
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    });
+    setHoverIdx(best);
+    onHoverPoint(points[best]);
+  };
+
+  const handleMouseLeave = () => {
+    setHoverIdx(null);
+    onHoverPoint(null);
+  };
+
+  const hoverCoord = hoverIdx !== null ? coords[hoverIdx] : null;
+
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      style={{ width: "100%", height: "auto", display: "block", cursor: "crosshair" }}
+      onMouseMove={handleMouseMove}
+      onMouseLeave={handleMouseLeave}
+    >
+      <defs>
+        <linearGradient id="prismIntraArea" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={isUp ? "#E53945" : "#0FA37F"} stopOpacity="0.24" />
+          <stop offset="100%" stopColor={isUp ? "#E53945" : "#0FA37F"} stopOpacity="0.0" />
+        </linearGradient>
+      </defs>
+
+      {/* Horizontal Gridlines */}
+      <line x1={padL} y1={padT} x2={padL + plotW} y2={padT} stroke="var(--border-soft)" strokeWidth="1" />
+      <line x1={padL} y1={padT + plotH * 0.25} x2={padL + plotW} y2={padT + plotH * 0.25} stroke="var(--border-soft)" strokeWidth="0.7" strokeDasharray="2 3" />
+      <line x1={padL} y1={midY} x2={padL + plotW} y2={midY} stroke="var(--ink-3)" strokeWidth="1" strokeDasharray="4 3" />
+      <line x1={padL} y1={padT + plotH * 0.75} x2={padL + plotW} y2={padT + plotH * 0.75} stroke="var(--border-soft)" strokeWidth="0.7" strokeDasharray="2 3" />
+      <line x1={padL} y1={padT + plotH} x2={padL + plotW} y2={padT + plotH} stroke="var(--border-soft)" strokeWidth="1" />
+
+      {/* Vertical Trading Time Gridlines (09:30 / 10:30 / 11:30|13:00 / 14:00 / 15:00) */}
+      {[0, 0.25, 0.5, 0.75, 1].map((frac, idx) => {
+        const vx = padL + plotW * frac;
+        return (
+          <line
+            key={idx}
+            x1={vx}
+            y1={padT}
+            x2={vx}
+            y2={padT + plotH}
+            stroke={frac === 0.5 ? "var(--ink-3)" : "var(--border-soft)"}
+            strokeWidth={frac === 0.5 ? "0.9" : "0.7"}
+            strokeDasharray={frac === 0 || frac === 1 ? undefined : "2 3"}
+            opacity={frac === 0.5 ? 0.55 : 0.75}
+          />
+        );
+      })}
+
+      {/* Area, VWAP & Price Line */}
+      <polygon points={areaPts} fill="url(#prismIntraArea)" />
+      <polyline points={avgPts} fill="none" stroke="var(--warn)" strokeWidth="1.35" strokeDasharray="3 2" />
+      <polyline points={pricePts} fill="none" stroke={lineColor} strokeWidth="2" strokeLinejoin="round" />
+
+      {/* Current Price Marker */}
+      <circle cx={lastCoord.x.toFixed(1)} cy={lastCoord.y.toFixed(1)} r="3.6" fill={lineColor} stroke="#fff" strokeWidth="1.5" />
+
+      {/* Hover Crosshair */}
+      {hoverCoord && (
+        <>
+          <line x1={hoverCoord.x} y1={padT} x2={hoverCoord.x} y2={padT + plotH} stroke="var(--accent)" strokeWidth="1" strokeDasharray="2 2" />
+          <line x1={padL} y1={hoverCoord.y} x2={padL + plotW} y2={hoverCoord.y} stroke="var(--accent)" strokeWidth="1" strokeDasharray="2 2" />
+          <circle cx={hoverCoord.x} cy={hoverCoord.y} r="4" fill="var(--accent)" stroke="#fff" strokeWidth="1.5" />
+        </>
+      )}
+
+      {/* Right Y-Axis Symmetric Labels */}
+      <text x={padL + plotW + 6} y={padT + 8} fill="var(--up)" fontSize="10" fontFamily="var(--font-mono)">
+        {yMax.toFixed(dec)} ({signNum(maxPct, 2)}%)
+      </text>
+      <text x={padL + plotW + 6} y={midY + 3} fill="var(--ink-2)" fontSize="10" fontFamily="var(--font-mono)">
+        昨收 {prev.toFixed(dec)}
+      </text>
+      <text x={padL + plotW + 6} y={padT + plotH} fill="var(--down)" fontSize="10" fontFamily="var(--font-mono)">
+        {yMin.toFixed(dec)} ({signNum(minPct, 2)}%)
+      </text>
+
+      {/* Bottom X-Axis Full-Day Trading Labels */}
+      <text x={padL} y={H - 5} fill="var(--ink-3)" fontSize="10" fontFamily="var(--font-mono)">
+        09:30
+      </text>
+      <text x={padL + plotW * 0.25} y={H - 5} fill="var(--ink-3)" fontSize="10" fontFamily="var(--font-mono)" textAnchor="middle">
+        10:30
+      </text>
+      <text x={padL + plotW * 0.5} y={H - 5} fill="var(--ink-2)" fontSize="10" fontFamily="var(--font-mono)" textAnchor="middle">
+        11:30 / 13:00
+      </text>
+      <text x={padL + plotW * 0.75} y={H - 5} fill="var(--ink-3)" fontSize="10" fontFamily="var(--font-mono)" textAnchor="middle">
+        14:00
+      </text>
+      <text x={padL + plotW} y={H - 5} fill="var(--ink-3)" fontSize="10" fontFamily="var(--font-mono)" textAnchor="end">
+        15:00
+      </text>
+    </svg>
+  );
+}
+
+export function DetailPanel(props: DetailPanelProps) {
+  const {
+    quote,
+    intraday,
+    holding,
+    rules,
+    privacyMask,
+    onSaveHolding,
+    onDeleteHolding,
+    onToggleRule,
+    onDeleteRule,
+    onOpenNewRule,
+    onEditRule,
+  } = props;
+
+  const [editingHolding, setEditingHolding] = useState(false);
+  const [costInput, setCostInput] = useState("");
+  const [sharesInput, setSharesInput] = useState("");
+  const [stopInput, setStopInput] = useState("2.5");
+  const [hoverPoint, setHoverPoint] = useState<IntradayPoint | null>(null);
+
+  if (!quote) {
+    return (
+      <div className="panel glass-surface">
+        <div className="panel-header">
+          <div className="panel-title">单股透视与风控面板</div>
+        </div>
+        <div className="muted" style={{ padding: 48, textAlign: "center" }}>
+          请在左侧选择一个自选标的查看分时、五档盘口与告警规则
+        </div>
+      </div>
+    );
+  }
+
+  const isUp = quote.change_pct >= 0;
+  const cls = isUp ? "up" : "down";
+  const dec = quote.decimals;
+  const maxObVol = Math.max(
+    ...quote.order_book.asks.map((a) => a.volume),
+    ...quote.order_book.bids.map((b) => b.volume),
+    1
+  );
+  const flowTotalAbs = Math.max(
+    Math.abs(quote.capital_flow.super_net_inflow) + Math.abs(quote.capital_flow.big_net_inflow),
+    1
+  );
+
+  const holdGainPct = holding && holding.cost_price > 0 ? ((quote.price - holding.cost_price) / holding.cost_price) * 100 : 0;
+  const holdPnl = holding ? (quote.price - holding.cost_price) * holding.shares : 0;
+  const peak = holding ? Math.max(holding.peak_gain_pct, holdGainPct) : 0;
+  const drawdown = holding ? Math.max(0, peak - holdGainPct) : 0;
+
+  const startEditHolding = () => {
+    setCostInput(holding ? String(holding.cost_price) : quote.price.toFixed(dec));
+    setSharesInput(holding ? String(holding.shares) : "100");
+    setStopInput(holding ? String(holding.trailing_stop_pct) : "2.5");
+    setEditingHolding(true);
+  };
+
+  const submitHolding = async () => {
+    const c = Number(costInput);
+    const s = Number(sharesInput);
+    const st = Number(stopInput);
+    if (c > 0 && s > 0 && st > 0) {
+      await onSaveHolding(quote.symbol, c, s, st);
+      setEditingHolding(false);
+    }
+  };
+
+  return (
+    <div className="panel glass-surface">
+      <div className="panel-header">
+        <div className="panel-title">单股透视与风控面板</div>
+        <span className="muted num" style={{ fontSize: 11 }}>
+          数据源: {quote.source} · 更新 {quote.updated_at}
+        </span>
+      </div>
+
+      <div className="detail-body">
+        <div className="detail-hero">
+          <div>
+            <div className="detail-title">
+              <span>{quote.name}</span>
+              <span className="num muted" style={{ fontSize: 14, fontWeight: 600 }}>
+                {quote.code}
+              </span>
+              <span className="board-tag">{quote.board}</span>
+            </div>
+            <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+              昨收 <span className="num">{quote.prev_close.toFixed(dec)}</span> · 最高{" "}
+              <span className="num up">{quote.high.toFixed(dec)}</span> · 最低{" "}
+              <span className="num down">{quote.low.toFixed(dec)}</span>
+            </div>
+          </div>
+
+          <div className={`num ${cls}`}>
+            <div className="detail-price">{quote.price.toFixed(dec)}</div>
+            <div style={{ fontSize: 12.5, fontWeight: 700, textAlign: "right" }}>
+              {signNum(quote.change_amt, dec)} ({signNum(quote.change_pct, 2)}%)
+            </div>
+          </div>
+        </div>
+
+        <div className="metrics-row num">
+          <div className="metric-cell">
+            <div className="metric-k">换手率</div>
+            <div className="metric-v">{quote.turnover_rate.toFixed(2)}%</div>
+          </div>
+          <div className="metric-cell">
+            <div className="metric-k">量比</div>
+            <div className={`metric-v ${quote.vol_ratio >= 2 ? "warn" : ""}`}>{quote.vol_ratio.toFixed(2)}</div>
+          </div>
+          <div className="metric-cell">
+            <div className="metric-k">主力净流入</div>
+            <div className={`metric-v ${quote.capital_flow.available ? (quote.capital_flow.main_net_inflow >= 0 ? "up" : "down") : "muted"}`}>
+              {quote.capital_flow.available ? formatFlowYuan(quote.capital_flow.main_net_inflow) : "降级不可用"}
+            </div>
+          </div>
+          <div className="metric-cell">
+            <div className="metric-k">启用规则</div>
+            <div className="metric-v">
+              {rules.filter((r) => r.enabled).length} / {rules.length}
+            </div>
+          </div>
+        </div>
+
+        <div className="sub-box">
+          <div className="sub-title">
+            <span>
+              分时走势{" "}
+              {hoverPoint && (
+                <span className="num muted" style={{ fontWeight: 500, fontSize: 11, marginLeft: 6 }}>
+                  {hoverPoint.time} · 价 {hoverPoint.price.toFixed(dec)} (
+                  {signNum(((hoverPoint.price - quote.prev_close) / quote.prev_close) * 100, 2)}%) · 均{" "}
+                  {hoverPoint.avg_price.toFixed(dec)}
+                </span>
+              )}
+            </span>
+            <div style={{ display: "flex", gap: 10, fontSize: 11, fontWeight: 500 }}>
+              <span>
+                <i style={{ display: "inline-block", width: 10, height: 2, background: isUp ? "var(--up)" : "var(--down)", marginRight: 4, verticalAlign: "middle" }} />
+                现价
+              </span>
+              <span>
+                <i style={{ display: "inline-block", width: 10, height: 2, background: "var(--warn)", marginRight: 4, verticalAlign: "middle" }} />
+                VWAP 均价
+              </span>
+            </div>
+          </div>
+          <IntradayChart quote={quote} points={intraday} onHoverPoint={setHoverPoint} />
+        </div>
+
+        <div className="orderbook-flow-grid">
+          <div className="sub-box">
+            <div className="sub-title">
+              <span>五档盘口</span>
+              <span className="muted" style={{ fontWeight: 400, fontSize: 10.5 }}>单位: 手</span>
+            </div>
+            {quote.order_book.asks.length === 0 ? (
+              <div className="muted" style={{ fontSize: 11.5, padding: "12px 0" }}>暂无五档盘口数据</div>
+            ) : (
+              <>
+                {quote.order_book.asks.map((a) => (
+                  <div className="ob-row num" key={a.level}>
+                    <span className="muted">{a.level}</span>
+                    <span className="down">{a.price.toFixed(dec)}</span>
+                    <div className="ob-vol-wrap">
+                      <div className="ob-bar ask" style={{ width: `${Math.round((a.volume / maxObVol) * 100)}%` }} />
+                      {a.anomaly_tag && <span className="ob-tag pressure">{a.anomaly_tag}</span>}
+                      <span style={{ position: "relative", zIndex: 1 }}>{a.volume.toLocaleString("zh-CN")}</span>
+                    </div>
+                  </div>
+                ))}
+                <div className="ob-divider" />
+                {quote.order_book.bids.map((b) => (
+                  <div className="ob-row num" key={b.level}>
+                    <span className="muted">{b.level}</span>
+                    <span className="up">{b.price.toFixed(dec)}</span>
+                    <div className="ob-vol-wrap">
+                      <div className="ob-bar bid" style={{ width: `${Math.round((b.volume / maxObVol) * 100)}%` }} />
+                      {b.anomaly_tag && <span className="ob-tag support">{b.anomaly_tag}</span>}
+                      <span style={{ position: "relative", zIndex: 1 }}>{b.volume.toLocaleString("zh-CN")}</span>
+                    </div>
+                  </div>
+                ))}
+              </>
+            )}
+          </div>
+
+          <div className="sub-box">
+            <div className="sub-title">
+              <span>主力资金流向</span>
+              {quote.capital_flow.available && (
+                <span className={`num ${quote.capital_flow.main_net_inflow >= 0 ? "up" : "down"}`}>
+                  {formatFlowYuan(quote.capital_flow.main_net_inflow)}
+                </span>
+              )}
+            </div>
+            {quote.capital_flow.available ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 9 }} className="num">
+                <div>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 3 }}>
+                    <span>超大单净额</span>
+                    <span className={quote.capital_flow.super_net_inflow >= 0 ? "up" : "down"}>
+                      {formatFlowYuan(quote.capital_flow.super_net_inflow)}
+                    </span>
+                  </div>
+                  <div className="flow-mini-track">
+                    <div
+                      style={{
+                        height: "100%",
+                        width: `${Math.min(100, (Math.abs(quote.capital_flow.super_net_inflow) / flowTotalAbs) * 100)}%`,
+                        background: quote.capital_flow.super_net_inflow >= 0 ? "var(--up)" : "var(--down)",
+                      }}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 3 }}>
+                    <span>大单净额</span>
+                    <span className={quote.capital_flow.big_net_inflow >= 0 ? "up" : "down"}>
+                      {formatFlowYuan(quote.capital_flow.big_net_inflow)}
+                    </span>
+                  </div>
+                  <div className="flow-mini-track">
+                    <div
+                      style={{
+                        height: "100%",
+                        width: `${Math.min(100, (Math.abs(quote.capital_flow.big_net_inflow) / flowTotalAbs) * 100)}%`,
+                        background: quote.capital_flow.big_net_inflow >= 0 ? "var(--up)" : "var(--down)",
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="warn" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                {quote.capital_flow.note || "当前数据源不支持主力资金细分，价格与五档盘口继续运行。"}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Holding & Trailing Stop Risk Section */}
+        <div className="sub-box">
+          <div className="sub-title">
+            <span>持仓成本与移动止盈风控</span>
+            <div style={{ display: "flex", gap: 6 }}>
+              {holding && !editingHolding && (
+                <button className="btn-danger" onClick={() => onDeleteHolding(quote.symbol)}>
+                  清仓移除
+                </button>
+              )}
+              {!editingHolding && (
+                <button className="tab-btn active" onClick={startEditHolding}>
+                  {holding ? "编辑持仓" : "＋ 录入持仓"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {editingHolding ? (
+            <div className="form-grid" style={{ marginTop: 4 }}>
+              <div className="field">
+                <label>成本价 (元)</label>
+                <input type="number" step="0.001" value={costInput} onChange={(e) => setCostInput(e.target.value)} />
+              </div>
+              <div className="field">
+                <label>持仓股数</label>
+                <input type="number" step="100" value={sharesInput} onChange={(e) => setSharesInput(e.target.value)} />
+              </div>
+              <div className="field">
+                <label>移动止盈回撤线 (%)</label>
+                <input type="number" step="0.1" value={stopInput} onChange={(e) => setStopInput(e.target.value)} />
+              </div>
+              <div className="field" style={{ justifyContent: "flex-end", flexDirection: "row", alignItems: "flex-end", gap: 6 }}>
+                <button className="btn-ghost" onClick={() => setEditingHolding(false)}>取消</button>
+                <button className="btn-primary" onClick={submitHolding}>保存</button>
+              </div>
+            </div>
+          ) : holding ? (
+            <div className="risk-grid num">
+              <div>
+                <div className="metric-k">成本价 × 股数</div>
+                <div className="metric-v">
+                  {holding.cost_price.toFixed(dec)} × {formatValueMask(`${holding.shares}股`, privacyMask)}
+                </div>
+              </div>
+              <div>
+                <div className="metric-k">实时浮盈亏</div>
+                <div className={`metric-v ${holdGainPct >= 0 ? "up" : "down"}`}>
+                  {signNum(holdGainPct, 2)}% ({formatCurrency(holdPnl, privacyMask)})
+                </div>
+              </div>
+              <div>
+                <div className="metric-k">峰值回撤 / 止盈线</div>
+                <div className={`metric-v ${drawdown >= holding.trailing_stop_pct ? "up" : ""}`}>
+                  {drawdown.toFixed(2)}% / {holding.trailing_stop_pct.toFixed(2)}%
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="muted" style={{ fontSize: 11.5 }}>
+              未录入持仓。录入成本价与股数后可实时计算浮盈亏并启用移动止盈回撤告警。
+            </div>
+          )}
+        </div>
+
+        {/* Per-Stock Rules */}
+        <div>
+          <div className="sub-title" style={{ marginBottom: 7 }}>
+            <span>该标的告警规则 ({rules.length})</span>
+            <button className="tab-btn active" onClick={() => onOpenNewRule(quote.symbol)}>
+              ＋ 新建规则
+            </button>
+          </div>
+          {rules.length === 0 ? (
+            <div className="muted" style={{ fontSize: 11.5, padding: "8px 0" }}>
+              暂无告警规则，点击「＋ 新建规则」配置价位、量价、持仓风控或资金盘口告警。
+            </div>
+          ) : (
+            <div className="rules-list">
+              {rules.map((r) => (
+                <div className="rule-item" key={r.id}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span className={`sev-badge sev-${r.severity}`}>{SEVERITY_LABELS[r.severity]}</span>
+                      <strong style={{ fontSize: 12.5 }}>{r.name}</strong>
+                    </div>
+                    <div className="muted num" style={{ fontSize: 11, display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <span>{DIMENSION_LABELS[r.dimension]}</span>
+                      <span>·</span>
+                      <span>{TRIGGER_MODE_LABELS[r.trigger_mode]}</span>
+                      {r.trigger_mode === "cooldown_minutes" && <span>({r.cooldown_minutes}m)</span>}
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <button className="tab-btn" onClick={() => onEditRule(r)}>编辑</button>
+                    <button className="tab-btn" style={{ color: "var(--up)" }} onClick={() => onDeleteRule(r.id)}>删除</button>
+                    <button
+                      className={`switch ${r.enabled ? "on" : ""}`}
+                      onClick={() => onToggleRule(r.id)}
+                      aria-label="切换规则状态"
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
