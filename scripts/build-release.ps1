@@ -36,7 +36,8 @@ if (-not $SetupExe -or -not $SigFile) {
 }
 
 $Signature = (Get-Content $SigFile.FullName -Raw).Trim()
-$DownloadUrl = "https://github.com/$GithubRepo/releases/latest/download/$($SetupExe.Name)"
+$AssetName = $SetupExe.Name -replace '\s+', '.'
+$DownloadUrl = "https://github.com/$GithubRepo/releases/latest/download/$AssetName"
 
 $Manifest = [ordered]@{
   version  = "v$Version"

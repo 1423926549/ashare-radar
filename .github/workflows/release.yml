@@ -13,19 +13,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check updater signing key secret
+        id: check_key
+        shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+            "has_key=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "TAURI_SIGNING_PRIVATE_KEY secret not configured; skipping CI build."
+          } else {
+            "has_key=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
       - uses: actions/setup-node@v4
+        if: steps.check_key.outputs.has_key == 'true'
         with:
           node-version: "22"
 
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.check_key.outputs.has_key == 'true'
 
       - name: Install frontend dependencies & build
+        if: steps.check_key.outputs.has_key == 'true'
         working-directory: web
         run: |
           npm install
           npm run build
 
       - name: Build & sign Tauri NSIS installer
+        if: steps.check_key.outputs.has_key == 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
