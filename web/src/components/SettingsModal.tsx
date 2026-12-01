@@ -75,7 +75,7 @@ export function SettingsModal({
   );
   const [idxCodeInput, setIdxCodeInput] = useState("");
   const [idxNameInput, setIdxNameInput] = useState("");
-  const [appVersion, setAppVersion] = useState("0.1.1");
+  const [appVersion, setAppVersion] = useState("0.1.2");
   const [autostart, setAutostart] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
   const [msg, setMsg] = useState("");

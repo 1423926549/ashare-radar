@@ -62,7 +62,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "ashare-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "ashare-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ashare-core",
  "ashare-server",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "ashare-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ashare-core",

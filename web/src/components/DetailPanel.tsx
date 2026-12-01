@@ -760,57 +760,33 @@ export function DetailPanel(props: DetailPanelProps) {
         </div>
 
         <div className="sub-box">
-          <div className="sub-title" style={{ flexWrap: "wrap", gap: 6 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <div className="chart-mode-tabs">
-                {(
-                  [
-                    ["intraday", "今日分时"],
-                    ["5d", "5日分时"],
-                    ["kline", "日K线"],
-                  ] as [ChartMode, string][]
-                ).map(([m, label]) => (
-                  <button
-                    key={m}
-                    className={`tab-btn ${chartMode === m ? "active" : ""}`}
-                    onClick={() => onChangeChartMode(m)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              {chartMode === "intraday" && hoverPoint && (
-                <span className="num muted" style={{ fontWeight: 500, fontSize: 11 }}>
-                  {hoverPoint.time} · 价 {hoverPoint.price.toFixed(dec)} (
-                  {signNum(((hoverPoint.price - prevCloseBase) / prevCloseBase) * 100, 2)}%) · 均{" "}
-                  {hoverPoint.avg_price.toFixed(dec)} · 量 {formatLotsShort(hoverPoint.volume)}
-                </span>
-              )}
-              {chartMode === "5d" && hoverFive && (
-                <span className="num muted" style={{ fontWeight: 500, fontSize: 11 }}>
-                  {hoverFive.date} {hoverFive.time} · 价 {hoverFive.price.toFixed(dec)} (
-                  {signNum(((hoverFive.price - (hoverFive.prev_close || prevCloseBase)) / (hoverFive.prev_close || prevCloseBase)) * 100, 2)}
-                  %) · 量 {formatLotsShort(hoverFive.volume)}
-                </span>
-              )}
-              {chartMode === "kline" && hoverKline && (
-                <span className="num muted" style={{ fontWeight: 500, fontSize: 11 }}>
-                  {hoverKline.bar.date} · 开{hoverKline.bar.open.toFixed(dec)} 收{hoverKline.bar.close.toFixed(dec)} 高
-                  {hoverKline.bar.high.toFixed(dec)} 低{hoverKline.bar.low.toFixed(dec)} (
-                  {signNum(((hoverKline.bar.close - hoverKline.prevClose) / hoverKline.prevClose) * 100, 2)}%) · 量{" "}
-                  {formatLotsShort(hoverKline.bar.volume)}
-                </span>
-              )}
+          <div className="sub-title" style={{ flexWrap: "nowrap", gap: 8 }}>
+            <div className="chart-mode-tabs">
+              {(
+                [
+                  ["intraday", "今日分时"],
+                  ["5d", "5日分时"],
+                  ["kline", "日K线"],
+                ] as [ChartMode, string][]
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  className={`tab-btn ${chartMode === m ? "active" : ""}`}
+                  onClick={() => onChangeChartMode(m)}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
             {chartMode === "kline" ? (
-              <div style={{ display: "flex", gap: 8, fontSize: 10.5, fontWeight: 600 }} className="num">
+              <div style={{ display: "flex", gap: 8, fontSize: 10.5, fontWeight: 600, whiteSpace: "nowrap" }} className="num">
                 <span style={{ color: "#F59E0B" }}>MA5</span>
                 <span style={{ color: "#3B82F6" }}>MA10</span>
                 <span style={{ color: "#A855F7" }}>MA20</span>
               </div>
             ) : (
-              <div style={{ display: "flex", gap: 10, fontSize: 11, fontWeight: 500 }}>
+              <div style={{ display: "flex", gap: 10, fontSize: 11, fontWeight: 500, whiteSpace: "nowrap" }}>
                 <span>
                   <i style={{ display: "inline-block", width: 10, height: 2, background: isUp ? "var(--up)" : "var(--down)", marginRight: 4, verticalAlign: "middle" }} />
                   现价
@@ -821,6 +797,37 @@ export function DetailPanel(props: DetailPanelProps) {
                 </span>
               </div>
             )}
+          </div>
+
+          <div
+            className="num muted"
+            style={{
+              height: 18,
+              lineHeight: "18px",
+              fontSize: 11,
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {(() => {
+              if (chartMode === "intraday") {
+                const pt = hoverPoint || intraday[intraday.length - 1];
+                if (!pt) return "悬停图表查看分时明细";
+                return `${pt.time} · 价 ${pt.price.toFixed(dec)} (${signNum(((pt.price - prevCloseBase) / prevCloseBase) * 100, 2)}%) · 均 ${pt.avg_price.toFixed(dec)} · 量 ${formatLotsShort(pt.volume)}`;
+              }
+              if (chartMode === "5d") {
+                const pt = hoverFive || fiveDay[fiveDay.length - 1];
+                if (!pt) return "悬停图表查看5日分时明细";
+                const base = pt.prev_close || prevCloseBase;
+                return `${pt.date} ${pt.time} · 价 ${pt.price.toFixed(dec)} (${signNum(((pt.price - base) / base) * 100, 2)}%) · 量 ${formatLotsShort(pt.volume)}`;
+              }
+              const lastIdx = kline.length - 1;
+              const bar = hoverKline?.bar || (lastIdx >= 0 ? kline[lastIdx] : null);
+              if (!bar) return "悬停图表查看日K明细";
+              const prevC = hoverKline?.prevClose || (lastIdx > 0 ? kline[lastIdx - 1].close : bar.open);
+              return `${bar.date} · 开${bar.open.toFixed(dec)} 收${bar.close.toFixed(dec)} 高${bar.high.toFixed(dec)} 低${bar.low.toFixed(dec)} (${signNum(((bar.close - prevC) / prevC) * 100, 2)}%) · 量 ${formatLotsShort(bar.volume)}`;
+            })()}
           </div>
 
           {chartMode === "intraday" && (
