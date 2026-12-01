@@ -6,10 +6,10 @@ use encoding_rs::GBK;
 use reqwest::Client;
 
 use crate::calendar::shanghai_now;
-use crate::market::eastmoney::tag_order_book_anomalies;
+use crate::market::eastmoney::{compute_vwap, tag_order_book_anomalies};
 use crate::models::{
-    decimals_for_board, infer_board, symbol_code, CapitalFlow, OrderBook, OrderBookLevel,
-    StockQuote,
+    decimals_for_board, infer_board, symbol_code, CapitalFlow, KlinePoint, OrderBook,
+    OrderBookLevel, StockQuote,
 };
 
 fn parse_f64(parts: &[&str], idx: usize) -> f64 {
@@ -116,6 +116,10 @@ pub fn parse_sina_line(
     };
     tag_order_book_anomalies(&mut ob);
 
+    let volume = parse_lots_from_shares(&parts, 8);
+    let amount = parse_f64(&parts, 9);
+    let vwap = compute_vwap(price, volume, amount);
+
     Some(StockQuote {
         symbol: sym,
         code,
@@ -129,10 +133,11 @@ pub fn parse_sina_line(
             let l = parse_f64(&parts, 5);
             if l > 0.0 { l.min(price) } else { price }
         },
+        vwap,
         change_amt,
         change_pct,
-        volume: parse_lots_from_shares(&parts, 8),
-        amount: parse_f64(&parts, 9),
+        volume,
+        amount,
         turnover_rate: 0.0,
         vol_ratio: 1.0,
         order_book: ob,
@@ -148,6 +153,47 @@ pub fn parse_sina_line(
         decimals,
         sparkline: Vec::new(),
     })
+}
+
+pub async fn fetch_daily_kline(
+    client: &Client,
+    symbol: &str,
+    limit: usize,
+) -> Result<Vec<KlinePoint>> {
+    let url = format!(
+        "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={symbol}&scale=240&ma=no&datalen={limit}"
+    );
+    let arr: Vec<serde_json::Value> = client
+        .get(&url)
+        .header("Referer", "https://finance.sina.com.cn/")
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(date) = item.get("day").and_then(|v| v.as_str()) else { continue };
+        let open = item.get("open").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let close = item.get("close").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let high = item.get("high").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let low = item.get("low").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let vol_shares = item.get("volume").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        if close > 0.0 {
+            out.push(KlinePoint {
+                date: date.to_string(),
+                open,
+                close,
+                high,
+                low,
+                volume: (vol_shares / 100.0).max(0.0).round() as u64,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err(anyhow!("新浪日K数据为空"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -12,8 +12,8 @@ use tokio::task::JoinSet;
 
 use crate::calendar::{evaluate_session, shanghai_now};
 use crate::models::{
-    infer_board, symbol_code, IndexItem, IntradayPoint, MarketSessionStatus, SearchCandidate,
-    StockQuote, WatchlistItem,
+    infer_board, symbol_code, FiveDayPoint, IndexItem, IntradayPoint, KlinePoint, MarketBreadth,
+    MarketSessionStatus, SearchCandidate, StockQuote, WatchlistItem,
 };
 use crate::ring_buffer::{RingBuffer, TickSample};
 
@@ -21,6 +21,10 @@ pub struct MarketFeedCoordinator {
     client: Client,
     intraday_cache: Mutex<HashMap<String, Vec<IntradayPoint>>>,
     intraday_fetched_at: Mutex<HashMap<String, Instant>>,
+    five_day_cache: Mutex<HashMap<String, (Instant, Vec<FiveDayPoint>)>>,
+    kline_cache: Mutex<HashMap<String, (Instant, Vec<KlinePoint>)>>,
+    breadth_cache: Mutex<Option<MarketBreadth>>,
+    breadth_fetched_at: Mutex<Option<Instant>>,
     last_quotes_cache: Mutex<(Vec<StockQuote>, Vec<StockQuote>)>,
 }
 
@@ -36,6 +40,10 @@ impl MarketFeedCoordinator {
             client: eastmoney::build_http_client(),
             intraday_cache: Mutex::new(HashMap::new()),
             intraday_fetched_at: Mutex::new(HashMap::new()),
+            five_day_cache: Mutex::new(HashMap::new()),
+            kline_cache: Mutex::new(HashMap::new()),
+            breadth_cache: Mutex::new(None),
+            breadth_fetched_at: Mutex::new(None),
             last_quotes_cache: Mutex::new((Vec::new(), Vec::new())),
         }
     }
@@ -45,7 +53,7 @@ impl MarketFeedCoordinator {
         watchlist: &[WatchlistItem],
         indices_cfg: &[IndexItem],
         ring: &mut RingBuffer,
-    ) -> (MarketSessionStatus, Vec<StockQuote>, Vec<StockQuote>) {
+    ) -> (MarketSessionStatus, Vec<StockQuote>, Vec<StockQuote>, Option<MarketBreadth>) {
         let now_utc = Utc::now();
         let now_ms = now_utc.timestamp_millis();
         let (phase, phase_label, is_trading) = evaluate_session(now_utc);
@@ -85,7 +93,8 @@ impl MarketFeedCoordinator {
                             latency_ms: t0.elapsed().as_millis() as u64,
                             server_time,
                         };
-                        return (session, cached_indices, cached_quotes);
+                        let breadth = self.breadth_cache.lock().await.clone();
+                        return (session, cached_indices, cached_quotes, breadth);
                     }
                 },
             },
@@ -137,6 +146,7 @@ impl MarketFeedCoordinator {
             .map(|q| q.symbol.clone())
             .collect();
         self.refresh_intraday_cache_for_symbols(&all_syms).await;
+        let breadth = self.refresh_breadth_if_stale(is_trading).await;
 
         let intraday_map = self.intraday_cache.lock().await.clone();
         attach_sparklines(ring, &intraday_map, &mut indices);
@@ -155,7 +165,22 @@ impl MarketFeedCoordinator {
             latency_ms,
             server_time,
         };
-        (session, indices, quotes)
+        (session, indices, quotes, breadth)
+    }
+
+    async fn refresh_breadth_if_stale(&self, is_trading: bool) -> Option<MarketBreadth> {
+        let ttl = Duration::from_secs(if is_trading { 15 } else { 60 });
+        let is_stale = {
+            let fetched_at = self.breadth_fetched_at.lock().await;
+            fetched_at.is_none_or(|t| Instant::now().saturating_duration_since(t) >= ttl)
+        };
+        if is_stale {
+            if let Ok(b) = eastmoney::fetch_market_breadth(&self.client).await {
+                *self.breadth_cache.lock().await = Some(b);
+                *self.breadth_fetched_at.lock().await = Some(Instant::now());
+            }
+        }
+        self.breadth_cache.lock().await.clone()
     }
 
     async fn refresh_intraday_cache_for_symbols(&self, symbols: &[String]) {
@@ -239,6 +264,60 @@ impl MarketFeedCoordinator {
         cache.get(symbol).cloned().unwrap_or_default()
     }
 
+    pub async fn fetch_5day(&self, symbol: &str) -> Vec<FiveDayPoint> {
+        let now = Instant::now();
+        {
+            let cache = self.five_day_cache.lock().await;
+            if let Some((ts, pts)) = cache.get(symbol) {
+                if now.saturating_duration_since(*ts) < Duration::from_secs(60) {
+                    return pts.clone();
+                }
+            }
+        }
+        if let Ok(pts) = tencent::fetch_5day_intraday(&self.client, symbol).await {
+            self.five_day_cache
+                .lock()
+                .await
+                .insert(symbol.to_string(), (Instant::now(), pts.clone()));
+            return pts;
+        }
+        self.five_day_cache
+            .lock()
+            .await
+            .get(symbol)
+            .map(|(_, pts)| pts.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn fetch_kline(&self, symbol: &str) -> Vec<KlinePoint> {
+        let now = Instant::now();
+        {
+            let cache = self.kline_cache.lock().await;
+            if let Some((ts, pts)) = cache.get(symbol) {
+                if now.saturating_duration_since(*ts) < Duration::from_secs(300) {
+                    return pts.clone();
+                }
+            }
+        }
+        let fetched = match tencent::fetch_daily_kline(&self.client, symbol, 60).await {
+            Ok(pts) if !pts.is_empty() => Ok(pts),
+            _ => sina::fetch_daily_kline(&self.client, symbol, 60).await,
+        };
+        if let Ok(pts) = fetched {
+            self.kline_cache
+                .lock()
+                .await
+                .insert(symbol.to_string(), (Instant::now(), pts.clone()));
+            return pts;
+        }
+        self.kline_cache
+            .lock()
+            .await
+            .get(symbol)
+            .map(|(_, pts)| pts.clone())
+            .unwrap_or_default()
+    }
+
     pub async fn search_symbols(&self, query: &str) -> Vec<SearchCandidate> {
         if let Ok(list) = eastmoney::search_suggest(&self.client, query).await {
             if !list.is_empty() {
@@ -271,6 +350,11 @@ fn attach_sparklines(
 ) {
     for q in quotes {
         if let Some(pts) = intraday_map.get(&q.symbol) {
+            if let Some(last_pt) = pts.last() {
+                if last_pt.avg_price > 0.0 {
+                    q.vwap = last_pt.avg_price;
+                }
+            }
             if pts.len() >= 2 {
                 let mut sp: Vec<f64> = pts.iter().map(|p| p.price).collect();
                 if let Some(last) = sp.last_mut() {

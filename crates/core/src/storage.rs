@@ -385,6 +385,30 @@ impl Storage {
         Ok(())
     }
 
+    pub fn reorder_watchlist(&self, symbols: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (idx, sym) in symbols.iter().enumerate() {
+            tx.execute(
+                "UPDATE watchlist_items SET sort_order = ?1 WHERE symbol = ?2",
+                params![(idx as i32) + 1, sym],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_watchlist_group(&self, symbol: &str, group_name: &str) -> Result<()> {
+        let clean = group_name.trim();
+        let group = if clean.is_empty() { "watch" } else { clean };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE watchlist_items SET group_name = ?1 WHERE symbol = ?2",
+            params![group, symbol],
+        )?;
+        Ok(())
+    }
+
     pub fn list_holdings(&self) -> Result<Vec<Holding>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -633,7 +657,46 @@ impl Storage {
         if next.smtp.password == "********" {
             next.smtp.password = current.smtp.password;
         }
+        if next.webhook.token == "********" {
+            next.webhook.token = current.webhook.token;
+        }
         next.poll_interval_secs = next.poll_interval_secs.clamp(2, 60);
+        next.mini_opacity = next.mini_opacity.clamp(0.45, 1.0);
+        next.theme = if next.theme == "dark" {
+            "dark".to_string()
+        } else {
+            "light".to_string()
+        };
+        next.boss_key = {
+            let trimmed = next.boss_key.trim();
+            if trimmed.is_empty() {
+                "Alt+H".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let mut clean_groups: Vec<String> = Vec::new();
+        for grp in next.custom_groups {
+            let t = grp.trim().to_string();
+            if t.is_empty() || matches!(t.as_str(), "all" | "holding" | "watch" | "etf") {
+                continue;
+            }
+            if !clean_groups.iter().any(|x| x == &t) {
+                clean_groups.push(t);
+                if clean_groups.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        next.custom_groups = clean_groups;
+
+        next.update_fallback_endpoints = next
+            .update_fallback_endpoints
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
 
         let mut normalized_indices: Vec<IndexItem> = Vec::new();
         for item in next.indices {
@@ -787,5 +850,38 @@ mod tests {
 
         let reloaded = storage.get_settings().unwrap();
         assert_eq!(reloaded.indices, saved.indices);
+    }
+
+    #[test]
+    fn test_reorder_group_and_settings_preserve() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.update_watchlist_group("sz002594", "新能源").unwrap();
+        let list = storage.list_watchlist().unwrap();
+        let byd = list.iter().find(|w| w.symbol == "sz002594").unwrap();
+        assert_eq!(byd.group_name, "新能源");
+
+        storage
+            .reorder_watchlist(&["sz002594".into(), "sh600519".into()])
+            .unwrap();
+        let reordered = storage.list_watchlist().unwrap();
+        assert_eq!(reordered[0].symbol, "sz002594");
+        assert_eq!(reordered[1].symbol, "sh600519");
+
+        let mut s = storage.get_settings().unwrap();
+        s.webhook.token = "secret-tok".into();
+        s.theme = "dark".into();
+        s.mini_opacity = 0.2; // should clamp to 0.45
+        s.custom_groups = vec!["all".into(), "新能源".into(), "新能源".into(), "高股息".into()];
+        let saved1 = storage.save_settings(s).unwrap();
+        assert_eq!(saved1.theme, "dark");
+        assert!((saved1.mini_opacity - 0.45).abs() < 1e-4);
+        assert_eq!(saved1.custom_groups, vec!["新能源", "高股息"]);
+
+        let mut masked = saved1.masked();
+        assert_eq!(masked.webhook.token, "********");
+        masked.boss_key = " ".into();
+        let saved2 = storage.save_settings(masked).unwrap();
+        assert_eq!(saved2.webhook.token, "secret-tok");
+        assert_eq!(saved2.boss_key, "Alt+H");
     }
 }

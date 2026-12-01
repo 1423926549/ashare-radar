@@ -5,10 +5,18 @@ import type { UpdateInfo, UpdateProgress } from "../types";
 interface UpdateModalProps {
   info: UpdateInfo;
   customEndpoint: string;
+  fallbackEndpoints: string[];
+  readyMode?: boolean;
   onClose: () => void;
 }
 
-export function UpdateModal({ info, customEndpoint, onClose }: UpdateModalProps) {
+export function UpdateModal({
+  info,
+  customEndpoint,
+  fallbackEndpoints,
+  readyMode = false,
+  onClose,
+}: UpdateModalProps) {
   const [installing, setInstalling] = useState(false);
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [errMsg, setErrMsg] = useState("");
@@ -29,9 +37,14 @@ export function UpdateModal({ info, customEndpoint, onClose }: UpdateModalProps)
     setInstalling(true);
     setErrMsg("");
     try {
-      await invokeDesktop("install_update", {
-        customEndpoint: customEndpoint.trim() || null,
-      });
+      if (readyMode) {
+        await invokeDesktop("apply_downloaded_update");
+      } else {
+        await invokeDesktop("install_update", {
+          customEndpoint: customEndpoint.trim() || null,
+          fallbackEndpoints: fallbackEndpoints.length > 0 ? fallbackEndpoints : null,
+        });
+      }
     } catch (e) {
       setErrMsg(e instanceof Error ? e.message : String(e));
       setInstalling(false);
@@ -42,7 +55,9 @@ export function UpdateModal({ info, customEndpoint, onClose }: UpdateModalProps)
     <div className="modal-backdrop" onClick={() => !installing && onClose()}>
       <div className="modal-card" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <strong style={{ fontSize: 15 }}>发现新版本 v{info.version}</strong>
+          <strong style={{ fontSize: 15 }}>
+            {readyMode ? `新版本 v${info.version} 已准备就绪` : `发现新版本 v${info.version}`}
+          </strong>
           {!installing && (
             <button className="btn-ghost" onClick={onClose}>
               关闭
@@ -63,7 +78,13 @@ export function UpdateModal({ info, customEndpoint, onClose }: UpdateModalProps)
           </div>
         </div>
 
-        {installing && (
+        {readyMode && !installing && (
+          <div style={{ fontSize: 12, color: "var(--down)", fontWeight: 600 }}>
+            安装包已于后台下载并通过 Ed25519 数字签名校验，点击下方按钮即可覆盖升级并重启。
+          </div>
+        )}
+
+        {installing && !readyMode && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }} className="num">
               <span>正在下载并校验数字签名...</span>
@@ -95,7 +116,11 @@ export function UpdateModal({ info, customEndpoint, onClose }: UpdateModalProps)
             </button>
           )}
           <button className="btn-primary" disabled={installing} onClick={handleInstall}>
-            {installing ? "正在更新..." : "立即下载并重启更新"}
+            {installing
+              ? "正在安装并重启..."
+              : readyMode
+              ? "立即安装并重启"
+              : "立即下载并重启更新"}
           </button>
         </div>
       </div>

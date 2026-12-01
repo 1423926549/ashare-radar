@@ -6,10 +6,10 @@ use encoding_rs::GBK;
 use reqwest::Client;
 
 use crate::calendar::shanghai_now;
-use crate::market::eastmoney::tag_order_book_anomalies;
+use crate::market::eastmoney::{compute_vwap, tag_order_book_anomalies};
 use crate::models::{
-    decimals_for_board, infer_board, symbol_code, CapitalFlow, IntradayPoint, OrderBook,
-    OrderBookLevel, StockQuote,
+    decimals_for_board, infer_board, symbol_code, CapitalFlow, FiveDayPoint, IntradayPoint,
+    KlinePoint, OrderBook, OrderBookLevel, StockQuote,
 };
 
 fn parse_f64(parts: &[&str], idx: usize) -> f64 {
@@ -121,6 +121,9 @@ pub fn parse_tencent_line(
         let vr = parse_f64(&parts, 49);
         if vr > 0.0 { vr } else { 1.0 }
     };
+    let volume = parse_u64(&parts, 6);
+    let amount = parse_f64(&parts, 37) * 10_000.0;
+    let vwap = compute_vwap(price, volume, amount);
 
     Some(StockQuote {
         symbol: sym,
@@ -132,10 +135,11 @@ pub fn parse_tencent_line(
         open,
         high,
         low,
+        vwap,
         change_amt: parse_f64(&parts, 31),
         change_pct: parse_f64(&parts, 32),
-        volume: parse_u64(&parts, 6),
-        amount: parse_f64(&parts, 37) * 10_000.0,
+        volume,
+        amount,
         turnover_rate: parse_f64(&parts, 38),
         vol_ratio,
         order_book: ob,
@@ -159,12 +163,7 @@ pub async fn fetch_intraday(client: &Client, symbol: &str) -> Result<Vec<Intrada
     parse_tencent_intraday(symbol, &body)
 }
 
-pub fn parse_tencent_intraday(symbol: &str, body: &serde_json::Value) -> Result<Vec<IntradayPoint>> {
-    let arr = body
-        .pointer(&format!("/data/{symbol}/data/data"))
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("腾讯分时返回结构异常"))?;
-
+fn parse_minute_rows(arr: &[serde_json::Value]) -> Vec<IntradayPoint> {
     let mut pts = Vec::with_capacity(arr.len());
     let mut sum_price = 0.0;
     let mut prev_cum_vol = 0_u64;
@@ -211,11 +210,133 @@ pub fn parse_tencent_intraday(symbol: &str, body: &serde_json::Value) -> Result<
             volume: bar_vol,
         });
     }
+    pts
+}
 
+pub fn parse_tencent_intraday(symbol: &str, body: &serde_json::Value) -> Result<Vec<IntradayPoint>> {
+    let arr = body
+        .pointer(&format!("/data/{symbol}/data/data"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("腾讯分时返回结构异常"))?;
+
+    let pts = parse_minute_rows(arr);
     if pts.is_empty() {
         return Err(anyhow!("腾讯分时数据为空"));
     }
     Ok(pts)
+}
+
+pub async fn fetch_5day_intraday(client: &Client, symbol: &str) -> Result<Vec<FiveDayPoint>> {
+    let url = format!("https://web.ifzq.gtimg.cn/appstock/app/day/query?code={symbol}");
+    let body: serde_json::Value = client.get(&url).send().await?.json().await?;
+    parse_tencent_5day(symbol, &body)
+}
+
+pub fn parse_tencent_5day(symbol: &str, body: &serde_json::Value) -> Result<Vec<FiveDayPoint>> {
+    let days = body
+        .pointer(&format!("/data/{symbol}/data"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("腾讯5日分时返回结构异常"))?;
+
+    let mut day_blocks: Vec<(String, f64, Vec<IntradayPoint>)> = Vec::new();
+    for day in days {
+        let raw_date = day.get("date").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let prec = day
+            .get("prec")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(0.0);
+        let Some(rows) = day.get("data").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let pts = parse_minute_rows(rows);
+        if !pts.is_empty() {
+            day_blocks.push((raw_date, prec, pts));
+        }
+    }
+
+    day_blocks.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    for (raw_date, prec, pts) in day_blocks {
+        let date_label = if raw_date.len() == 8 {
+            format!("{}-{}", &raw_date[4..6], &raw_date[6..8])
+        } else {
+            raw_date
+        };
+        let day_prev = if prec > 0.0 { prec } else { pts[0].price };
+        for pt in pts {
+            out.push(FiveDayPoint {
+                date: date_label.clone(),
+                time: pt.time,
+                price: pt.price,
+                avg_price: pt.avg_price,
+                volume: pt.volume,
+                prev_close: day_prev,
+            });
+        }
+    }
+
+    if out.is_empty() {
+        return Err(anyhow!("腾讯5日分时数据为空"));
+    }
+    Ok(out)
+}
+
+fn val_f64(val: Option<&serde_json::Value>) -> f64 {
+    match val {
+        Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(serde_json::Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+pub async fn fetch_daily_kline(
+    client: &Client,
+    symbol: &str,
+    limit: usize,
+) -> Result<Vec<KlinePoint>> {
+    let url = format!(
+        "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={symbol},day,,,{limit},qfq"
+    );
+    let body: serde_json::Value = client.get(&url).send().await?.json().await?;
+    parse_tencent_kline(symbol, &body)
+}
+
+pub fn parse_tencent_kline(symbol: &str, body: &serde_json::Value) -> Result<Vec<KlinePoint>> {
+    let arr = body
+        .pointer(&format!("/data/{symbol}/qfqday"))
+        .or_else(|| body.pointer(&format!("/data/{symbol}/day")))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("腾讯日K返回结构异常"))?;
+
+    let mut out = Vec::with_capacity(arr.len());
+    for row in arr {
+        let Some(cols) = row.as_array() else { continue };
+        if cols.len() < 6 {
+            continue;
+        }
+        let Some(date) = cols[0].as_str() else { continue };
+        let open = val_f64(cols.get(1));
+        let close = val_f64(cols.get(2));
+        let high = val_f64(cols.get(3));
+        let low = val_f64(cols.get(4));
+        let volume = val_f64(cols.get(5)).max(0.0).round() as u64;
+        if close > 0.0 {
+            out.push(KlinePoint {
+                date: date.to_string(),
+                open,
+                close,
+                high,
+                low,
+                volume,
+            });
+        }
+    }
+
+    if out.is_empty() {
+        return Err(anyhow!("腾讯日K数据为空"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -254,5 +375,38 @@ mod tests {
         assert!((pts[0].avg_price - 1.243).abs() < 1e-4);
         assert_eq!(pts[1].time, "09:31");
         assert_eq!(pts[1].volume, 146744);
+    }
+
+    #[test]
+    fn test_parse_tencent_5day_and_kline() {
+        let day5 = serde_json::json!({
+            "data": {
+                "sh600519": {
+                    "data": [
+                        { "date": "20261201", "prec": "1465.00", "data": ["0930 1466.00 100 14660000.0"] },
+                        { "date": "20261130", "prec": "1460.00", "data": ["0930 1462.00 80 11696000.0"] }
+                    ]
+                }
+            }
+        });
+        let pts5 = parse_tencent_5day("sh600519", &day5).unwrap();
+        assert_eq!(pts5.len(), 2);
+        assert_eq!(pts5[0].date, "11-30");
+        assert_eq!(pts5[1].date, "12-01");
+
+        let kline = serde_json::json!({
+            "data": {
+                "sh600519": {
+                    "qfqday": [
+                        ["2026-11-30", "1450.00", "1465.00", "1470.00", "1445.00", "21000.00"],
+                        ["2026-12-01", "1464.00", "1472.00", "1478.00", "1458.00", "25000.00"]
+                    ]
+                }
+            }
+        });
+        let ks = parse_tencent_kline("sh600519", &kline).unwrap();
+        assert_eq!(ks.len(), 2);
+        assert_eq!(ks[0].volume, 21000);
+        assert!((ks[1].close - 1472.0).abs() < 1e-6);
     }
 }

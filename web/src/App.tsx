@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  UnauthorizedError,
   api,
   getStoredPasscode,
   getWsUrl,
@@ -8,10 +7,11 @@ import {
   isDesktopApp,
   listenDesktopEvent,
   setStoredPasscode,
+  UnauthorizedError,
 } from "./api";
 import { AddStockModal } from "./components/AddStockModal";
 import { AlertStream } from "./components/AlertStream";
-import { DetailPanel } from "./components/DetailPanel";
+import { type ChartMode, DetailPanel } from "./components/DetailPanel";
 import { IndexStrip } from "./components/IndexStrip";
 import { MiniTicker } from "./components/MiniTicker";
 import { RuleModal } from "./components/RuleModal";
@@ -23,15 +23,18 @@ import type {
   AlertEvent,
   AlertRule,
   AppSettings,
+  FiveDayPoint,
   Holding,
   IntradayPoint,
+  KlinePoint,
+  MarketBreadth,
   MarketSessionStatus,
   StockQuote,
   UpdateInfo,
   WatchlistItem,
   WsFrame,
 } from "./types";
-import { SEVERITY_LABELS, playTieredChime } from "./utils";
+import { playTieredChime, SEVERITY_LABELS, speakAlertTts } from "./utils";
 
 interface ToastItem {
   id: string;
@@ -40,26 +43,33 @@ interface ToastItem {
 
 const DEFAULT_SESSION: MarketSessionStatus = {
   phase: "pre_market",
-  label: "连接中",
+  label: "初始化中",
   is_trading: false,
-  active_source: "初始化",
+  active_source: "连接中",
   latency_ms: 0,
   server_time: "--:--:--",
 };
 
-export default function App() {
-  const isMiniMode = new URLSearchParams(window.location.search).get("mode") === "mini";
+export function App() {
+  const isMiniMode =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("mode") === "mini";
+
   if (isMiniMode) {
     return <MiniTicker />;
   }
+
   return <MainWorkbench />;
 }
+
+export default App;
 
 function MainWorkbench() {
   const desktopMode = isDesktopApp();
   const [session, setSession] = useState<MarketSessionStatus>(DEFAULT_SESSION);
   const [indices, setIndices] = useState<StockQuote[]>([]);
   const [quotes, setQuotes] = useState<StockQuote[]>([]);
+  const [breadth, setBreadth] = useState<MarketBreadth | null>(null);
   const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
   const [holdings, setHoldings] = useState<Holding[]>([]);
   const [rules, setRules] = useState<AlertRule[]>([]);
@@ -67,7 +77,11 @@ function MainWorkbench() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
 
   const [selectedSymbol, setSelectedSymbol] = useState<string>("");
+  const [chartMode, setChartMode] = useState<ChartMode>("intraday");
   const [intraday, setIntraday] = useState<IntradayPoint[]>([]);
+  const [fiveDay, setFiveDay] = useState<FiveDayPoint[]>([]);
+  const [kline, setKline] = useState<KlinePoint[]>([]);
+
   const [groupFilter, setGroupFilter] = useState<string>("all");
   const [searchText, setSearchText] = useState<string>("");
   const [privacyMask, setPrivacyMask] = useState<boolean>(false);
@@ -81,7 +95,8 @@ function MainWorkbench() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [ruleModalState, setRuleModalState] = useState<{ symbol: string; editing?: AlertRule | null } | null>(null);
-  const [updateModalInfo, setUpdateModalInfo] = useState<UpdateInfo | null>(null);
+  const [updateModalState, setUpdateModalState] = useState<{ info: UpdateInfo; readyMode: boolean } | null>(null);
+  const [readyUpdate, setReadyUpdate] = useState<UpdateInfo | null>(null);
 
   const [needsPasscode, setNeedsPasscode] = useState(false);
   const [passcodeInput, setPasscodeInput] = useState("");
@@ -89,6 +104,13 @@ function MainWorkbench() {
 
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
+  const ttsRef = useRef(false);
+  ttsRef.current = Boolean(settings?.tts_enabled);
+
+  useEffect(() => {
+    const theme = settings?.theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = theme;
+  }, [settings?.theme]);
 
   const pushToast = useCallback((event: AlertEvent) => {
     const tid = `${event.id}-${Date.now()}`;
@@ -105,6 +127,7 @@ function MainWorkbench() {
       setSession(data.session);
       setIndices(data.indices);
       setQuotes(data.quotes);
+      setBreadth(data.breadth ?? null);
       setWatchlist(data.watchlist);
       setHoldings(data.holdings);
       setRules(data.rules);
@@ -125,15 +148,51 @@ function MainWorkbench() {
     loadBootstrap();
   }, [loadBootstrap]);
 
+  const saveAndSyncSettings = useCallback(
+    async (next: AppSettings) => {
+      const saved = await api.saveSettings(next);
+      setSettings(saved);
+      if (desktopMode) {
+        await invokeDesktop("sync_desktop_appearance", {
+          theme: saved.theme,
+          miniOpacity: saved.mini_opacity,
+          miniSymbols: saved.mini_symbols,
+        }).catch(() => {});
+      }
+      return saved;
+    },
+    [desktopMode]
+  );
+
   const runUpdateCheck = useCallback(
-    async (customEndpoint: string, silent: boolean): Promise<{ available: boolean; message: string }> => {
+    async (
+      customEndpoint: string,
+      fallbackEndpoints: string[],
+      silent: boolean,
+      allowAutoDownload = false
+    ): Promise<{ available: boolean; message: string }> => {
       try {
         const info = await invokeDesktop<UpdateInfo>("check_for_update", {
           customEndpoint: customEndpoint.trim() || null,
+          fallbackEndpoints: fallbackEndpoints.length > 0 ? fallbackEndpoints : null,
         });
         if (!info) return { available: false, message: "仅桌面端支持检查更新" };
         if (info.available && info.version) {
-          setUpdateModalInfo(info);
+          if (silent && allowAutoDownload) {
+            try {
+              const dl = await invokeDesktop<UpdateInfo>("download_update", {
+                customEndpoint: customEndpoint.trim() || null,
+                fallbackEndpoints: fallbackEndpoints.length > 0 ? fallbackEndpoints : null,
+              });
+              if (dl?.available && dl.version) {
+                setReadyUpdate(dl);
+                return { available: true, message: `新版本 v${dl.version} 已在后台下载就绪` };
+              }
+            } catch {
+              // fallback to manual modal
+            }
+          }
+          setUpdateModalState({ info, readyMode: false });
           return { available: true, message: `发现新版本 v${info.version}` };
         }
         return { available: false, message: `当前已是最新版本 (v${info.current_version})` };
@@ -151,28 +210,47 @@ function MainWorkbench() {
     if (!desktopMode || !settings || autoCheckedRef.current) return;
     autoCheckedRef.current = true;
     const timer = window.setTimeout(() => {
-      void runUpdateCheck(settings.update_endpoint || "", true);
+      void runUpdateCheck(
+        settings.update_endpoint || "",
+        settings.update_fallback_endpoints || [],
+        true,
+        Boolean(settings.auto_download_update)
+      );
     }, 3000);
     return () => window.clearTimeout(timer);
   }, [desktopMode, settings, runUpdateCheck]);
 
   useEffect(() => {
     if (!desktopMode) return;
-    let unlisten = () => {};
+    let unlistenUpdate = () => {};
+    let unlistenSelect = () => {};
     void listenDesktopEvent("open-update-check", () => {
       setShowSettingsModal(true);
-      void runUpdateCheck(settings?.update_endpoint || "", true);
+      void runUpdateCheck(
+        settings?.update_endpoint || "",
+        settings?.update_fallback_endpoints || [],
+        true,
+        false
+      );
     }).then((fn) => {
-      unlisten = fn;
+      unlistenUpdate = fn;
     });
-    return () => unlisten();
-  }, [desktopMode, settings?.update_endpoint, runUpdateCheck]);
+    void listenDesktopEvent<string>("select-symbol", (sym) => {
+      if (sym) setSelectedSymbol(sym);
+    }).then((fn) => {
+      unlistenSelect = fn;
+    });
+    return () => {
+      unlistenUpdate();
+      unlistenSelect();
+    };
+  }, [desktopMode, settings?.update_endpoint, settings?.update_fallback_endpoints, runUpdateCheck]);
 
   const hasOpenModal =
     showAddModal ||
     showSettingsModal ||
     Boolean(ruleModalState) ||
-    Boolean(updateModalInfo) ||
+    Boolean(updateModalState) ||
     needsPasscode;
   useEffect(() => {
     if (!hasOpenModal) return;
@@ -191,6 +269,8 @@ function MainWorkbench() {
 
   // Fetch intraday series on symbol change, plus clean 12s refresh
   useEffect(() => {
+    setFiveDay([]);
+    setKline([]);
     if (!selectedSymbol) {
       setIntraday([]);
       return;
@@ -211,6 +291,30 @@ function MainWorkbench() {
       window.clearInterval(timer);
     };
   }, [selectedSymbol]);
+
+  // Lazy-fetch 5-day intraday or daily K-line when switched
+  useEffect(() => {
+    if (!selectedSymbol) return;
+    let active = true;
+    if (chartMode === "5d" && fiveDay.length === 0) {
+      api
+        .intraday5d(selectedSymbol)
+        .then((pts) => {
+          if (active) setFiveDay(pts);
+        })
+        .catch(() => {});
+    } else if (chartMode === "kline" && kline.length === 0) {
+      api
+        .kline(selectedSymbol)
+        .then((bars) => {
+          if (active) setKline(bars);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [selectedSymbol, chartMode, fiveDay.length, kline.length]);
 
   // WebSocket real-time connection
   useEffect(() => {
@@ -237,11 +341,15 @@ function MainWorkbench() {
             setSession(frame.payload.session);
             setIndices(frame.payload.indices);
             setQuotes(frame.payload.quotes);
+            if (frame.payload.breadth !== undefined) {
+              setBreadth(frame.payload.breadth ?? null);
+            }
           } else if (frame.type === "alert_triggered") {
             const ev = frame.payload;
             setAlerts((prev) => [ev, ...prev.filter((x) => x.id !== ev.id)].slice(0, 100));
             setGlowSymbols((prev) => ({ ...prev, [ev.symbol]: Date.now() + 7000 }));
             playTieredChime(ev.severity, soundRef.current);
+            speakAlertTts(ev, ttsRef.current);
             pushToast(ev);
             if (!desktopMode && "Notification" in window && Notification.permission === "granted") {
               new Notification(`${SEVERITY_LABELS[ev.severity]} · ${ev.stock_name}`, {
@@ -263,7 +371,7 @@ function MainWorkbench() {
       if (retryTimer) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [needsPasscode, pushToast]);
+  }, [needsPasscode, pushToast, desktopMode]);
 
   const handleToggleSound = () => {
     const next = !soundEnabled;
@@ -284,9 +392,18 @@ function MainWorkbench() {
     }
   };
 
+  const quoteMap = new Map(quotes.map((q) => [q.symbol, q]));
+  let totalHoldingValue = 0;
+  holdings.forEach((h) => {
+    const q = quoteMap.get(h.symbol);
+    if (q && q.price > 0) totalHoldingValue += q.price * h.shares;
+  });
+
   const selectedQuote = quotes.find((q) => q.symbol === selectedSymbol);
+  const selectedWatchlistItem = watchlist.find((w) => w.symbol === selectedSymbol);
   const selectedHolding = holdings.find((h) => h.symbol === selectedSymbol);
   const selectedRules = rules.filter((r) => r.symbol === selectedSymbol);
+  const customGroups = settings?.custom_groups || [];
 
   return (
     <>
@@ -296,10 +413,27 @@ function MainWorkbench() {
           wsConnected={wsConnected}
           privacyMask={privacyMask}
           soundEnabled={soundEnabled}
+          ttsEnabled={Boolean(settings?.tts_enabled)}
+          theme={settings?.theme === "dark" ? "dark" : "light"}
+          readyUpdate={readyUpdate}
           isDesktop={desktopMode}
           isPinned={isPinned}
           onTogglePrivacy={() => setPrivacyMask((v) => !v)}
           onToggleSound={handleToggleSound}
+          onToggleTts={() => {
+            if (!settings) return;
+            void saveAndSyncSettings({ ...settings, tts_enabled: !settings.tts_enabled });
+          }}
+          onToggleTheme={() => {
+            if (!settings) return;
+            void saveAndSyncSettings({
+              ...settings,
+              theme: settings.theme === "dark" ? "light" : "dark",
+            });
+          }}
+          onOpenReadyUpdate={() => {
+            if (readyUpdate) setUpdateModalState({ info: readyUpdate, readyMode: true });
+          }}
           onTogglePin={async () => {
             const pinned = await invokeDesktop<boolean>("toggle_always_on_top");
             if (typeof pinned === "boolean") setIsPinned(pinned);
@@ -311,7 +445,7 @@ function MainWorkbench() {
           onOpenSettings={() => setShowSettingsModal(true)}
         />
 
-        <IndexStrip indices={indices} />
+        <IndexStrip indices={indices} breadth={breadth} />
 
         <section className="main-grid">
           <WatchlistPanel
@@ -320,6 +454,7 @@ function MainWorkbench() {
             holdings={holdings}
             selectedSymbol={selectedSymbol}
             groupFilter={groupFilter}
+            customGroups={customGroups}
             searchText={searchText}
             privacyMask={privacyMask}
             glowSymbols={glowSymbols}
@@ -330,14 +465,40 @@ function MainWorkbench() {
               await api.deleteWatchlist(sym);
               await loadBootstrap();
             }}
+            onReorder={async (symbols) => {
+              await api.reorderWatchlist(symbols);
+              await loadBootstrap();
+            }}
+            onAddCustomGroup={async (name) => {
+              if (!settings) return;
+              const nextGroups = Array.from(new Set([...customGroups, name.trim()])).filter(Boolean);
+              await saveAndSyncSettings({ ...settings, custom_groups: nextGroups });
+            }}
+            onDeleteCustomGroup={async (name) => {
+              if (!settings) return;
+              const nextGroups = customGroups.filter((g) => g !== name);
+              await saveAndSyncSettings({ ...settings, custom_groups: nextGroups });
+              if (groupFilter === name) setGroupFilter("all");
+            }}
           />
 
           <DetailPanel
             quote={selectedQuote}
+            watchlistItem={selectedWatchlistItem}
+            customGroups={customGroups}
             intraday={intraday}
+            fiveDay={fiveDay}
+            kline={kline}
+            chartMode={chartMode}
             holding={selectedHolding}
+            totalHoldingValue={totalHoldingValue}
             rules={selectedRules}
             privacyMask={privacyMask}
+            onChangeChartMode={setChartMode}
+            onChangeStockGroup={async (sym, grp) => {
+              await api.updateWatchlistGroup(sym, grp);
+              await loadBootstrap();
+            }}
             onSaveHolding={async (sym, cost, shares, stop) => {
               await api.upsertHolding(sym, cost, shares, stop);
               await loadBootstrap();
@@ -391,6 +552,7 @@ function MainWorkbench() {
 
       {showAddModal && (
         <AddStockModal
+          customGroups={customGroups}
           onClose={() => setShowAddModal(false)}
           onAddSingle={async (sym, name, grp) => {
             const added = await api.addWatchlist(sym, name, grp);
@@ -429,22 +591,24 @@ function MainWorkbench() {
       {showSettingsModal && settings && (
         <SettingsModal
           settings={settings}
+          watchlist={watchlist}
           onClose={() => setShowSettingsModal(false)}
           onSave={async (next) => {
-            const saved = await api.saveSettings(next);
-            setSettings(saved);
+            await saveAndSyncSettings(next);
             await loadBootstrap();
           }}
           onRestored={loadBootstrap}
-          onCheckUpdate={(ep) => runUpdateCheck(ep, false)}
+          onCheckUpdate={(ep, fallbacks) => runUpdateCheck(ep, fallbacks, false, false)}
         />
       )}
 
-      {updateModalInfo && (
+      {updateModalState && (
         <UpdateModal
-          info={updateModalInfo}
+          info={updateModalState.info}
           customEndpoint={settings?.update_endpoint || ""}
-          onClose={() => setUpdateModalInfo(null)}
+          fallbackEndpoints={settings?.update_fallback_endpoints || []}
+          readyMode={updateModalState.readyMode}
+          onClose={() => setUpdateModalState(null)}
         />
       )}
 

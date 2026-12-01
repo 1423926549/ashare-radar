@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
+use std::sync::Mutex as StdMutex;
 
 use ashare_core::models::WsBroadcast;
 use ashare_server::{start_server, ServerConfig};
@@ -9,12 +10,21 @@ use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
+
+const DEFAULT_UPDATE_ENDPOINT: &str =
+    "https://github.com/1423926549/ashare-radar/releases/latest/download/latest.json";
 
 struct DesktopState {
     init_script: String,
+    boss_hidden: StdMutex<bool>,
+    mini_was_visible: StdMutex<bool>,
+    pending_update: AsyncMutex<Option<(Update, Vec<u8>)>>,
 }
 
 #[derive(Serialize)]
@@ -41,27 +51,48 @@ fn get_app_version() -> String {
 fn build_updater(
     app: &AppHandle,
     custom_endpoint: Option<String>,
+    fallback_endpoints: Option<Vec<String>>,
 ) -> Result<tauri_plugin_updater::Updater, String> {
-    let trimmed = custom_endpoint.unwrap_or_default().trim().to_string();
-    if !trimmed.is_empty() {
-        let parsed = url::Url::parse(&trimmed).map_err(|e| format!("更新地址格式无效: {e}"))?;
-        app.updater_builder()
-            .endpoints(vec![parsed])
-            .map_err(|e| e.to_string())?
-            .build()
-            .map_err(|e| e.to_string())
+    let mut urls: Vec<url::Url> = Vec::new();
+    let primary = custom_endpoint.unwrap_or_default().trim().to_string();
+    let primary_str = if primary.is_empty() {
+        DEFAULT_UPDATE_ENDPOINT.to_string()
     } else {
-        app.updater().map_err(|e| e.to_string())
+        primary
+    };
+    let parsed_primary =
+        url::Url::parse(&primary_str).map_err(|e| format!("更新地址格式无效 ({primary_str}): {e}"))?;
+    urls.push(parsed_primary);
+
+    if let Some(fallbacks) = fallback_endpoints {
+        for raw in fallbacks {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed =
+                url::Url::parse(trimmed).map_err(|e| format!("备用更新地址格式无效 ({trimmed}): {e}"))?;
+            if !urls.iter().any(|u| u == &parsed) {
+                urls.push(parsed);
+            }
+        }
     }
+
+    app.updater_builder()
+        .endpoints(urls)
+        .map_err(|e| e.to_string())?
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn check_for_update(
     app: AppHandle,
     custom_endpoint: Option<String>,
+    fallback_endpoints: Option<Vec<String>>,
 ) -> Result<UpdateInfo, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let updater = build_updater(&app, custom_endpoint)?;
+    let updater = build_updater(&app, custom_endpoint, fallback_endpoints)?;
     match updater.check().await.map_err(|e| format!("检查更新失败: {e}"))? {
         Some(update) => Ok(UpdateInfo {
             available: true,
@@ -81,11 +112,84 @@ async fn check_for_update(
 }
 
 #[tauri::command]
+async fn download_update(
+    app: AppHandle,
+    state: tauri::State<'_, DesktopState>,
+    custom_endpoint: Option<String>,
+    fallback_endpoints: Option<Vec<String>>,
+) -> Result<UpdateInfo, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let updater = build_updater(&app, custom_endpoint, fallback_endpoints)?;
+    let Some(update) = updater.check().await.map_err(|e| format!("检查更新失败: {e}"))? else {
+        return Ok(UpdateInfo {
+            available: false,
+            current_version,
+            version: None,
+            notes: None,
+            pub_date: None,
+        });
+    };
+
+    let info = UpdateInfo {
+        available: true,
+        current_version,
+        version: Some(update.version.clone()),
+        notes: update.body.clone(),
+        pub_date: update.date.map(|d| d.to_string()),
+    };
+
+    let mut downloaded_acc: u64 = 0;
+    let progress_app = app.clone();
+    let bytes = update
+        .download(
+            move |chunk_len, content_len| {
+                downloaded_acc = downloaded_acc.saturating_add(chunk_len as u64);
+                let percent = match content_len {
+                    Some(total) if total > 0 => {
+                        ((downloaded_acc.saturating_mul(100)) / total).min(100) as u8
+                    }
+                    _ => 0,
+                };
+                let _ = progress_app.emit(
+                    "update-progress",
+                    UpdateProgress {
+                        downloaded: downloaded_acc,
+                        total: content_len,
+                        percent,
+                    },
+                );
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("后台下载更新失败: {e}"))?;
+
+    *state.pending_update.lock().await = Some((update, bytes));
+    Ok(info)
+}
+
+#[tauri::command]
+async fn apply_downloaded_update(
+    app: AppHandle,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<(), String> {
+    let pending = state.pending_update.lock().await.take();
+    let Some((update, bytes)) = pending else {
+        return Err("尚未下载待安装的更新包".to_string());
+    };
+    update
+        .install(bytes)
+        .map_err(|e| format!("安装更新失败: {e}"))?;
+    app.restart();
+}
+
+#[tauri::command]
 async fn install_update(
     app: AppHandle,
     custom_endpoint: Option<String>,
+    fallback_endpoints: Option<Vec<String>>,
 ) -> Result<(), String> {
-    let updater = build_updater(&app, custom_endpoint)?;
+    let updater = build_updater(&app, custom_endpoint, fallback_endpoints)?;
     let Some(update) = updater.check().await.map_err(|e| format!("检查更新失败: {e}"))? else {
         return Err("当前已是最新版本".to_string());
     };
@@ -117,6 +221,95 @@ async fn install_update(
         .map_err(|e| format!("下载或安装更新失败: {e}"))?;
 
     app.restart();
+}
+
+#[tauri::command]
+fn get_autostart(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    if enabled {
+        app.autolaunch().enable().map_err(|e| e.to_string())?;
+    } else {
+        app.autolaunch().disable().map_err(|e| e.to_string())?;
+    }
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+fn register_boss_shortcut(app: &AppHandle, shortcut: &str) -> Result<String, String> {
+    let trimmed = shortcut.trim();
+    if trimmed.is_empty() {
+        return Err("老板键不能为空".to_string());
+    }
+    let _ = app.global_shortcut().unregister_all();
+    app.global_shortcut()
+        .register(trimmed)
+        .map_err(|e| format!("全局快捷键无效或已被占用 ({trimmed}): {e}"))?;
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+fn set_boss_key(app: AppHandle, shortcut: String) -> Result<String, String> {
+    register_boss_shortcut(&app, &shortcut)
+}
+
+fn toggle_boss_hide(app: &AppHandle, state: &DesktopState) {
+    let mut hidden = state.boss_hidden.lock().unwrap();
+    let mut mini_was = state.mini_was_visible.lock().unwrap();
+    if *hidden {
+        let _ = show_main_window(app.clone());
+        if *mini_was {
+            if let Some(mini) = app.get_webview_window("mini") {
+                let _ = mini.show();
+            }
+        }
+        *hidden = false;
+    } else {
+        let mini_visible = app
+            .get_webview_window("mini")
+            .and_then(|m| m.is_visible().ok())
+            .unwrap_or(false);
+        *mini_was = mini_visible;
+        if let Some(mini) = app.get_webview_window("mini") {
+            let _ = mini.hide();
+        }
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.hide();
+        }
+        *hidden = true;
+    }
+}
+
+#[tauri::command]
+fn focus_symbol(
+    app: AppHandle,
+    state: tauri::State<'_, DesktopState>,
+    symbol: String,
+) -> Result<(), String> {
+    *state.boss_hidden.lock().unwrap() = false;
+    show_main_window(app.clone())?;
+    let _ = app.emit("select-symbol", symbol);
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_desktop_appearance(
+    app: AppHandle,
+    theme: String,
+    mini_opacity: f32,
+    mini_symbols: Vec<String>,
+) -> Result<(), String> {
+    app.emit(
+        "settings-synced",
+        serde_json::json!({
+            "theme": theme,
+            "mini_opacity": mini_opacity,
+            "mini_symbols": mini_symbols,
+        }),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -208,15 +401,40 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(st) = app.try_state::<DesktopState>() {
+                *st.boss_hidden.lock().unwrap() = false;
+            }
             let _ = show_main_window(app.clone());
         }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        if let Some(st) = app.try_state::<DesktopState>() {
+                            toggle_boss_hide(app, &st);
+                        }
+                    }
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             get_app_version,
             check_for_update,
+            download_update,
+            apply_downloaded_update,
             install_update,
+            get_autostart,
+            set_autostart,
+            set_boss_key,
+            focus_symbol,
+            sync_desktop_appearance,
             toggle_always_on_top,
             show_main_window,
             toggle_mini_bar
@@ -240,20 +458,29 @@ fn main() {
             };
 
             let port = started.addr.port();
+            let start_minimized = started.initial_settings.start_minimized;
+            let boss_key = started.initial_settings.boss_key.clone();
             let init_script = format!(
                 "window.__ASHARE_API_BASE__ = 'http://127.0.0.1:{port}'; window.__ASHARE_DESKTOP__ = true;"
             );
             app.manage(DesktopState {
                 init_script: init_script.clone(),
+                boss_hidden: StdMutex::new(start_minimized),
+                mini_was_visible: StdMutex::new(false),
+                pending_update: AsyncMutex::new(None),
             });
+
+            if let Err(e) = register_boss_shortcut(app.handle(), &boss_key) {
+                warn!("Initial boss key registration skipped: {e}");
+            }
 
             // Build main workbench window with injected local server port
             let main_win = match WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("A-Share Radar · 晨雾流体玻璃盯盘台")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(980.0, 640.0)
-                .visible(true)
-                .focused(true)
+                .visible(!start_minimized)
+                .focused(!start_minimized)
                 .center()
                 .initialization_script(&init_script)
                 .build()

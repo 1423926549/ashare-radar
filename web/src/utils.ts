@@ -1,4 +1,4 @@
-import type { AlertSeverity, RuleDimension, RuleKind, TriggerMode } from "./types";
+import type { AlertEvent, AlertSeverity, RuleDimension, RuleKind, TriggerMode } from "./types";
 
 export function signNum(val: number, decimals: number): string {
   const fixed = Math.abs(val).toFixed(decimals);
@@ -41,7 +41,11 @@ export const RULE_KIND_META: Record<
   change_pct_below: { label: "日跌幅达到", dimension: "price_threshold", unit: "%", defaultThreshold: 3 },
   limit_up: { label: "触及涨停", dimension: "price_threshold", unit: "%(自动)", defaultThreshold: 10 },
   limit_down: { label: "触及跌停", dimension: "price_threshold", unit: "%(自动)", defaultThreshold: 10 },
-  limit_open: { label: "涨停开板", dimension: "price_threshold", unit: "%(自动)", defaultThreshold: 10 },
+  limit_open: { label: "涨停开板/炸板", dimension: "price_threshold", unit: "%(自动)", defaultThreshold: 10 },
+  vwap_above: { label: "站上分时均价线(VWAP)", dimension: "price_threshold", unit: "自动", defaultThreshold: 0 },
+  vwap_below: { label: "跌破分时均价线(VWAP)", dimension: "price_threshold", unit: "自动", defaultThreshold: 0 },
+  open_gap_up: { label: "竞价/开盘高开达到", dimension: "price_threshold", unit: "%", defaultThreshold: 3 },
+  open_gap_down: { label: "竞价/开盘低开达到", dimension: "price_threshold", unit: "%", defaultThreshold: 3 },
   rapid_surge_pct: { label: "N分钟急涨", dimension: "volume_price_anomaly", unit: "%", needsWindow: true, defaultThreshold: 2 },
   rapid_drop_pct: { label: "N分钟急跌", dimension: "volume_price_anomaly", unit: "%", needsWindow: true, defaultThreshold: 2 },
   vol_ratio_above: { label: "量比突增高于", dimension: "volume_price_anomaly", unit: "倍", defaultThreshold: 2.2 },
@@ -97,5 +101,22 @@ export function playTieredChime(sev: AlertSeverity, enabled: boolean): void {
     });
   } catch {
     // ignore browser autoplay restriction
+  }
+}
+
+export function speakAlertTts(event: AlertEvent, enabled: boolean): void {
+  if (!enabled || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  try {
+    const synth = window.speechSynthesis;
+    if (synth.pending) {
+      synth.cancel();
+    }
+    const text = `${event.stock_name}，${event.title}`;
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = "zh-CN";
+    utter.rate = 1.08;
+    synth.speak(utter);
+  } catch {
+    // ignore TTS restriction
   }
 }

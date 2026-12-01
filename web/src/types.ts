@@ -12,6 +12,10 @@ export type RuleKind =
   | "limit_up"
   | "limit_down"
   | "limit_open"
+  | "vwap_above"
+  | "vwap_below"
+  | "open_gap_up"
+  | "open_gap_down"
   | "rapid_surge_pct"
   | "rapid_drop_pct"
   | "vol_ratio_above"
@@ -55,6 +59,34 @@ export interface IntradayPoint {
   volume: number;
 }
 
+export interface KlinePoint {
+  date: string;
+  open: number;
+  close: number;
+  high: number;
+  low: number;
+  volume: number;
+}
+
+export interface FiveDayPoint {
+  date: string;
+  time: string;
+  price: number;
+  avg_price: number;
+  volume: number;
+  prev_close: number;
+}
+
+export interface MarketBreadth {
+  up_count: number;
+  down_count: number;
+  flat_count: number;
+  limit_up_count: number;
+  limit_down_count: number;
+  total_amount_yi: number;
+  updated_at: string;
+}
+
 export interface StockQuote {
   symbol: string;
   code: string;
@@ -65,6 +97,7 @@ export interface StockQuote {
   open: number;
   high: number;
   low: number;
+  vwap: number;
   change_amt: number;
   change_pct: number;
   volume: number;
@@ -142,6 +175,14 @@ export interface IndexItem {
   name: string;
 }
 
+export interface WebhookConfig {
+  enabled: boolean;
+  provider: string;
+  url: string;
+  token: string;
+  severities: AlertSeverity[];
+}
+
 export interface AppSettings {
   poll_interval_secs: number;
   lan_access: boolean;
@@ -149,8 +190,18 @@ export interface AppSettings {
   port: number;
   indices: IndexItem[];
   update_endpoint: string;
+  update_fallback_endpoints: string[];
+  auto_download_update: boolean;
+  theme: "light" | "dark";
+  tts_enabled: boolean;
+  custom_groups: string[];
+  mini_symbols: string[];
+  mini_opacity: number;
+  boss_key: string;
+  start_minimized: boolean;
   email_severities: AlertSeverity[];
   smtp: SmtpConfig;
+  webhook: WebhookConfig;
 }
 
 export interface UpdateInfo {
@@ -187,6 +238,7 @@ export interface BootstrapPayload {
   session: MarketSessionStatus;
   indices: StockQuote[];
   quotes: StockQuote[];
+  breadth?: MarketBreadth | null;
   watchlist: WatchlistItem[];
   holdings: Holding[];
   rules: AlertRule[];
@@ -201,6 +253,7 @@ export type WsFrame =
         session: MarketSessionStatus;
         indices: StockQuote[];
         quotes: StockQuote[];
+        breadth?: MarketBreadth | null;
       };
     }
   | {

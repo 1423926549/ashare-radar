@@ -138,6 +138,37 @@ pub struct IntradayPoint {
     pub volume: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KlinePoint {
+    pub date: String,
+    pub open: f64,
+    pub close: f64,
+    pub high: f64,
+    pub low: f64,
+    pub volume: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FiveDayPoint {
+    pub date: String,
+    pub time: String,
+    pub price: f64,
+    pub avg_price: f64,
+    pub volume: u64,
+    pub prev_close: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct MarketBreadth {
+    pub up_count: u32,
+    pub down_count: u32,
+    pub flat_count: u32,
+    pub limit_up_count: u32,
+    pub limit_down_count: u32,
+    pub total_amount_yi: f64,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StockQuote {
     pub symbol: String,
@@ -149,6 +180,8 @@ pub struct StockQuote {
     pub open: f64,
     pub high: f64,
     pub low: f64,
+    #[serde(default)]
+    pub vwap: f64,
     pub change_amt: f64,
     pub change_pct: f64,
     pub volume: u64,
@@ -203,6 +236,10 @@ pub enum RuleKind {
     LimitUp,
     LimitDown,
     LimitOpen,
+    VwapAbove,
+    VwapBelow,
+    OpenGapUp,
+    OpenGapDown,
     RapidSurgePct,
     RapidDropPct,
     VolRatioAbove,
@@ -334,6 +371,55 @@ pub fn default_indices() -> Vec<IndexItem> {
         .collect()
 }
 
+fn default_webhook_severities() -> Vec<AlertSeverity> {
+    vec![AlertSeverity::Important, AlertSeverity::Urgent]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub url: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default = "default_webhook_severities")]
+    pub severities: Vec<AlertSeverity>,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "wecom".to_string(),
+            url: String::new(),
+            token: String::new(),
+            severities: default_webhook_severities(),
+        }
+    }
+}
+
+impl WebhookConfig {
+    pub fn masked(&self) -> Self {
+        let mut copy = self.clone();
+        if !copy.token.is_empty() {
+            copy.token = "********".to_string();
+        }
+        copy
+    }
+}
+
+fn default_theme() -> String {
+    "light".to_string()
+}
+
+fn default_mini_opacity() -> f32 {
+    0.92
+}
+
+fn default_boss_key() -> String {
+    "Alt+H".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub poll_interval_secs: u64,
@@ -344,8 +430,28 @@ pub struct AppSettings {
     pub indices: Vec<IndexItem>,
     #[serde(default)]
     pub update_endpoint: String,
+    #[serde(default)]
+    pub update_fallback_endpoints: Vec<String>,
+    #[serde(default)]
+    pub auto_download_update: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub tts_enabled: bool,
+    #[serde(default)]
+    pub custom_groups: Vec<String>,
+    #[serde(default)]
+    pub mini_symbols: Vec<String>,
+    #[serde(default = "default_mini_opacity")]
+    pub mini_opacity: f32,
+    #[serde(default = "default_boss_key")]
+    pub boss_key: String,
+    #[serde(default)]
+    pub start_minimized: bool,
     pub email_severities: Vec<AlertSeverity>,
     pub smtp: SmtpConfig,
+    #[serde(default)]
+    pub webhook: WebhookConfig,
 }
 
 impl Default for AppSettings {
@@ -357,8 +463,18 @@ impl Default for AppSettings {
             port: 8765,
             indices: default_indices(),
             update_endpoint: String::new(),
+            update_fallback_endpoints: Vec::new(),
+            auto_download_update: false,
+            theme: default_theme(),
+            tts_enabled: false,
+            custom_groups: Vec::new(),
+            mini_symbols: Vec::new(),
+            mini_opacity: default_mini_opacity(),
+            boss_key: default_boss_key(),
+            start_minimized: false,
             email_severities: vec![AlertSeverity::Important, AlertSeverity::Urgent],
             smtp: SmtpConfig::default(),
+            webhook: WebhookConfig::default(),
         }
     }
 }
@@ -367,6 +483,7 @@ impl AppSettings {
     pub fn masked(&self) -> Self {
         let mut copy = self.clone();
         copy.smtp = self.smtp.masked();
+        copy.webhook = self.webhook.masked();
         copy
     }
 }
@@ -418,6 +535,7 @@ pub enum WsBroadcast {
         session: MarketSessionStatus,
         indices: Vec<StockQuote>,
         quotes: Vec<StockQuote>,
+        breadth: Option<MarketBreadth>,
     },
     AlertTriggered(AlertEvent),
     SessionUpdate(MarketSessionStatus),
@@ -439,5 +557,33 @@ mod tests {
         assert_eq!(infer_board("sh510300", false), "ETF");
         assert_eq!(to_eastmoney_secid("sh600519"), "1.600519");
         assert_eq!(to_eastmoney_secid("sz300750"), "0.300750");
+    }
+
+    #[test]
+    fn test_v010_settings_backward_compat() {
+        let v010 = r#"{
+            "poll_interval_secs": 5,
+            "lan_access": false,
+            "lan_passcode": "",
+            "port": 8765,
+            "email_severities": ["urgent"],
+            "smtp": {
+                "enabled": false,
+                "host": "",
+                "port": 465,
+                "username": "",
+                "password": "",
+                "from_email": "",
+                "to_email": "",
+                "use_tls": true
+            }
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(v010).unwrap();
+        assert_eq!(parsed.poll_interval_secs, 5);
+        assert_eq!(parsed.theme, "light");
+        assert!((parsed.mini_opacity - 0.92).abs() < 1e-4);
+        assert_eq!(parsed.boss_key, "Alt+H");
+        assert_eq!(parsed.webhook.provider, "wecom");
+        assert_eq!(parsed.indices.len(), 4);
     }
 }

@@ -6,10 +6,11 @@ use std::time::Duration;
 use ashare_core::alert_engine::AlertEngine;
 use ashare_core::market::MarketFeedCoordinator;
 use ashare_core::models::{
-    normalize_symbol, AlertEvent, AlertRule, AppSettings, BackupBundle, Holding, IntradayPoint,
-    MarketSessionStatus, SearchCandidate, SessionPhase, StockQuote, WatchlistItem, WsBroadcast,
+    normalize_symbol, AlertEvent, AlertRule, AppSettings, BackupBundle, FiveDayPoint, Holding,
+    IntradayPoint, KlinePoint, MarketBreadth, MarketSessionStatus, SearchCandidate, SessionPhase,
+    StockQuote, WatchlistItem, WsBroadcast,
 };
-use ashare_core::notifier::{send_email_alert, send_test_email};
+use ashare_core::notifier::{send_email_alert, send_test_email, send_test_webhook, send_webhook_alert};
 use ashare_core::ring_buffer::RingBuffer;
 use ashare_core::storage::Storage;
 use axum::extract::ws::{Message, WebSocket};
@@ -39,6 +40,7 @@ pub struct ServerConfig {
 pub struct StartedServer {
     pub addr: SocketAddr,
     pub tx: broadcast::Sender<WsBroadcast>,
+    pub initial_settings: AppSettings,
     pub join_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -47,6 +49,7 @@ struct SnapshotCache {
     session: MarketSessionStatus,
     indices: Vec<StockQuote>,
     quotes: Vec<StockQuote>,
+    breadth: Option<MarketBreadth>,
 }
 
 impl Default for SnapshotCache {
@@ -62,6 +65,7 @@ impl Default for SnapshotCache {
             },
             indices: Vec::new(),
             quotes: Vec::new(),
+            breadth: None,
         }
     }
 }
@@ -133,8 +137,12 @@ pub async fn start_server(cfg: ServerConfig) -> anyhow::Result<StartedServer> {
         .route("/api/bootstrap", get(bootstrap_handler))
         .route("/api/search", get(search_handler))
         .route("/api/stocks/:symbol/intraday", get(intraday_handler))
+        .route("/api/stocks/:symbol/intraday-5d", get(intraday_5d_handler))
+        .route("/api/stocks/:symbol/kline", get(kline_handler))
         .route("/api/watchlist", post(add_watchlist_handler))
         .route("/api/watchlist/batch", post(batch_watchlist_handler))
+        .route("/api/watchlist/reorder", put(reorder_watchlist_handler))
+        .route("/api/watchlist/:symbol/group", patch(update_watchlist_group_handler))
         .route("/api/watchlist/:symbol", delete(delete_watchlist_handler))
         .route("/api/holdings/:symbol", put(upsert_holding_handler))
         .route("/api/holdings/:symbol", delete(delete_holding_handler))
@@ -148,6 +156,7 @@ pub async fn start_server(cfg: ServerConfig) -> anyhow::Result<StartedServer> {
         .route("/api/settings", get(get_settings_handler))
         .route("/api/settings", put(save_settings_handler))
         .route("/api/settings/test-email", post(test_email_handler))
+        .route("/api/settings/test-webhook", post(test_webhook_handler))
         .route("/api/backup/export", get(export_backup_handler))
         .route("/api/backup/import", post(import_backup_handler))
         .route("/ws", get(ws_handler))
@@ -190,6 +199,7 @@ pub async fn start_server(cfg: ServerConfig) -> anyhow::Result<StartedServer> {
     Ok(StartedServer {
         addr: bound_addr,
         tx,
+        initial_settings: settings,
         join_handle,
     })
 }
@@ -245,7 +255,7 @@ async fn run_poll_cycle(state: &Arc<AppState>) {
     let holdings = state.storage.list_holdings().unwrap_or_default();
     let rules = state.storage.list_rules().unwrap_or_default();
 
-    let (session, indices, quotes) = {
+    let (session, indices, quotes, breadth) = {
         let mut ring = state.ring.lock().await;
         state
             .feed
@@ -277,12 +287,14 @@ async fn run_poll_cycle(state: &Arc<AppState>) {
         snap.session = session.clone();
         snap.indices = indices.clone();
         snap.quotes = quotes.clone();
+        snap.breadth = breadth.clone();
     }
 
     let _ = state.tx.send(WsBroadcast::QuoteSnapshot {
         session,
         indices,
         quotes,
+        breadth,
     });
 
     for ev in events {
@@ -301,6 +313,15 @@ fn dispatch_external_notifications(settings: &AppSettings, event: &AlertEvent) {
         tokio::spawn(async move {
             if let Err(e) = send_email_alert(&smtp, &ev).await {
                 warn!("Email alert delivery failed: {e}");
+            }
+        });
+    }
+    if settings.webhook.enabled && settings.webhook.severities.contains(&event.severity) {
+        let webhook = settings.webhook.clone();
+        let ev = event.clone();
+        tokio::spawn(async move {
+            if let Err(e) = send_webhook_alert(&webhook, &ev).await {
+                warn!("Webhook alert delivery failed: {e}");
             }
         });
     }
@@ -384,6 +405,7 @@ struct BootstrapPayload {
     session: MarketSessionStatus,
     indices: Vec<StockQuote>,
     quotes: Vec<StockQuote>,
+    breadth: Option<MarketBreadth>,
     watchlist: Vec<WatchlistItem>,
     holdings: Vec<Holding>,
     rules: Vec<AlertRule>,
@@ -421,6 +443,7 @@ async fn bootstrap_handler(
         session: snap.session,
         indices: snap.indices,
         quotes: snap.quotes,
+        breadth: snap.breadth,
         watchlist,
         holdings,
         rules,
@@ -447,6 +470,53 @@ async fn intraday_handler(
     Path(symbol): Path<String>,
 ) -> Json<Vec<IntradayPoint>> {
     Json(state.feed.fetch_intraday(&symbol).await)
+}
+
+async fn intraday_5d_handler(
+    State(state): State<Arc<AppState>>,
+    Path(symbol): Path<String>,
+) -> Json<Vec<FiveDayPoint>> {
+    Json(state.feed.fetch_5day(&symbol).await)
+}
+
+async fn kline_handler(
+    State(state): State<Arc<AppState>>,
+    Path(symbol): Path<String>,
+) -> Json<Vec<KlinePoint>> {
+    Json(state.feed.fetch_kline(&symbol).await)
+}
+
+#[derive(Deserialize)]
+struct ReorderWatchlistReq {
+    symbols: Vec<String>,
+}
+
+async fn reorder_watchlist_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ReorderWatchlistReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    state
+        .storage
+        .reorder_watchlist(&req.symbols)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct UpdateGroupReq {
+    group_name: String,
+}
+
+async fn update_watchlist_group_handler(
+    State(state): State<Arc<AppState>>,
+    Path(symbol): Path<String>,
+    Json(req): Json<UpdateGroupReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    state
+        .storage
+        .update_watchlist_group(&symbol, &req.group_name)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -674,6 +744,19 @@ async fn test_email_handler(
     Ok(Json(serde_json::json!({ "ok": true, "message": "测试邮件发送成功" })))
 }
 
+async fn test_webhook_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    let settings = state
+        .storage
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    send_test_webhook(&settings.webhook)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "message": "Webhook 测试消息发送成功" })))
+}
+
 async fn export_backup_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<(HeaderMap, Json<BackupBundle>), (StatusCode, Json<ApiError>)> {
@@ -715,6 +798,7 @@ async fn handle_ws_client(state: Arc<AppState>, mut socket: WebSocket) {
         session: snap.session,
         indices: snap.indices,
         quotes: snap.quotes,
+        breadth: snap.breadth,
     };
     if let Ok(text) = serde_json::to_string(&initial) {
         if socket.send(Message::Text(text)).await.is_err() {

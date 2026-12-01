@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::calendar::shanghai_now;
 use crate::models::{
     decimals_for_board, infer_board, normalize_symbol, symbol_code, to_eastmoney_secid,
-    CapitalFlow, IntradayPoint, OrderBook, SearchCandidate, StockQuote,
+    CapitalFlow, IntradayPoint, MarketBreadth, OrderBook, SearchCandidate, StockQuote,
 };
 
 pub fn build_http_client() -> Client {
@@ -60,6 +60,16 @@ pub fn tag_order_book_anomalies(ob: &mut OrderBook) {
             bid1.anomaly_tag = Some("拖单".to_string());
         }
     }
+}
+
+pub fn compute_vwap(price: f64, volume_hands: u64, amount_yuan: f64) -> f64 {
+    if volume_hands > 0 && amount_yuan > 0.0 && price > 0.0 {
+        let raw = amount_yuan / (volume_hands as f64 * 100.0);
+        if raw >= price * 0.5 && raw <= price * 1.5 {
+            return raw;
+        }
+    }
+    price
 }
 
 pub async fn fetch_batch_quotes(
@@ -121,6 +131,9 @@ pub async fn fetch_batch_quotes(
         let main_flow = json_f64(item.get("f62"));
         let super_flow = json_f64(item.get("f66"));
         let big_flow = json_f64(item.get("f72"));
+        let volume = json_u64(item.get("f5"));
+        let amount = json_f64(item.get("f6"));
+        let vwap = compute_vwap(price, volume, amount);
 
         quotes.push(StockQuote {
             symbol: sym,
@@ -136,10 +149,11 @@ pub async fn fetch_batch_quotes(
             open,
             high,
             low,
+            vwap,
             change_amt: json_f64(item.get("f4")),
             change_pct: json_f64(item.get("f3")),
-            volume: json_u64(item.get("f5")),
-            amount: json_f64(item.get("f6")),
+            volume,
+            amount,
             turnover_rate: json_f64(item.get("f8")),
             vol_ratio: {
                 let vr = json_f64(item.get("f10"));
@@ -239,4 +253,66 @@ pub async fn search_suggest(client: &Client, query: &str) -> Result<Vec<SearchCa
         }
     }
     Ok(out)
+}
+
+async fn fetch_pool_count(client: &Client, endpoint: &str, date_str: &str) -> u32 {
+    let url = format!(
+        "https://push2ex.eastmoney.com/{endpoint}?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fbt:asc&date={date_str}"
+    );
+    let Ok(resp) = client.get(&url).send().await else {
+        return 0;
+    };
+    let Ok(body) = resp.json::<Value>().await else {
+        return 0;
+    };
+    json_u64(body.pointer("/data/tc")) as u32
+}
+
+pub async fn fetch_market_breadth(client: &Client) -> Result<MarketBreadth> {
+    let now_local = shanghai_now(Utc::now());
+    let date_str = now_local.format("%Y%m%d").to_string();
+    let updated_at = now_local.format("%H:%M:%S").to_string();
+
+    let idx_url = "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&fields=f12,f14,f6,f104,f105,f106&secids=1.000001,0.399001,0.899050";
+
+    let (idx_res, zt_count, dt_count) = tokio::join!(
+        client.get(idx_url).send(),
+        fetch_pool_count(client, "getTopicZTPool", &date_str),
+        fetch_pool_count(client, "getTopicDTPool", &date_str)
+    );
+
+    let resp = idx_res?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("Eastmoney breadth HTTP {}", resp.status()));
+    }
+    let body: Value = resp.json().await?;
+    let diff = body
+        .pointer("/data/diff")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("Eastmoney 市场宽度响应异常"))?;
+
+    let mut up_count: u32 = 0;
+    let mut down_count: u32 = 0;
+    let mut flat_count: u32 = 0;
+    let mut total_amount_yuan: f64 = 0.0;
+
+    for item in diff {
+        up_count = up_count.saturating_add(json_u64(item.get("f104")) as u32);
+        down_count = down_count.saturating_add(json_u64(item.get("f105")) as u32);
+        flat_count = flat_count.saturating_add(json_u64(item.get("f106")) as u32);
+        let code = item.get("f12").and_then(|v| v.as_str()).unwrap_or_default();
+        if code == "000001" || code == "399001" {
+            total_amount_yuan += json_f64(item.get("f6"));
+        }
+    }
+
+    Ok(MarketBreadth {
+        up_count,
+        down_count,
+        flat_count,
+        limit_up_count: zt_count,
+        limit_down_count: dt_count,
+        total_amount_yi: total_amount_yuan / 1e8,
+        updated_at,
+    })
 }

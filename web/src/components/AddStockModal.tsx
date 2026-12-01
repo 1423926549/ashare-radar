@@ -3,12 +3,13 @@ import { api } from "../api";
 import type { SearchCandidate } from "../types";
 
 interface AddStockModalProps {
+  customGroups: string[];
   onClose: () => void;
   onAddSingle: (symbol: string, name: string, groupName: string) => Promise<void>;
   onBatchImport: (codes: string, groupName: string) => Promise<{ addedCount: number; invalid: string[] }>;
 }
 
-export function AddStockModal({ onClose, onAddSingle, onBatchImport }: AddStockModalProps) {
+export function AddStockModal({ customGroups, onClose, onAddSingle, onBatchImport }: AddStockModalProps) {
   const [tab, setTab] = useState<"search" | "batch">("search");
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchCandidate[]>([]);
@@ -76,6 +77,11 @@ export function AddStockModal({ onClose, onAddSingle, onBatchImport }: AddStockM
             <option value="watch">自选观察</option>
             <option value="holding">持仓</option>
             <option value="etf">ETF</option>
+            {customGroups.map((g) => (
+              <option key={g} value={g}>
+                {g}
+              </option>
+            ))}
           </select>
         </div>
 

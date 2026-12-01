@@ -135,10 +135,24 @@ impl AlertEngine {
     }
 }
 
+pub fn webhook_channel_label(provider: &str) -> &'static str {
+    match provider {
+        "wecom" => "企业微信",
+        "dingtalk" => "钉钉",
+        "feishu" => "飞书",
+        "pushplus" => "PushPlus",
+        "serverchan" => "Server酱",
+        _ => "Webhook",
+    }
+}
+
 pub fn channels_for_severity(severity: AlertSeverity, settings: &AppSettings) -> Vec<String> {
     let mut out = vec!["浏览器".to_string()];
     if settings.smtp.enabled && settings.email_severities.contains(&severity) {
         out.push("邮件 SMTP".to_string());
+    }
+    if settings.webhook.enabled && settings.webhook.severities.contains(&severity) {
+        out.push(webhook_channel_label(&settings.webhook.provider).to_string());
     }
     out
 }
@@ -245,14 +259,75 @@ fn evaluate_single_rule(
         }
         RuleKind::LimitOpen => {
             let lim = limit_pct_for_stock(quote);
+            let touched_limit = quote.prev_close > 0.0
+                && quote.high >= quote.prev_close * (1.0 + lim / 100.0);
             if quote.change_pct >= lim {
                 state.was_limit_locked = true;
                 EvalOutcome::NotMet
-            } else if state.was_limit_locked && quote.change_pct < lim - 0.25 {
+            } else if (state.was_limit_locked || touched_limit) && quote.change_pct < lim - 0.25 {
                 state.was_limit_locked = false;
                 EvalOutcome::Triggered(format!(
-                    "涨停开板提醒！现价 {:.dec$} ({:+.2}%)",
-                    quote.price, quote.change_pct
+                    "涨停开板/炸板提醒！最高 {:.dec$}，现价 {:.dec$} ({:+.2}%)",
+                    quote.high, quote.price, quote.change_pct
+                ))
+            } else {
+                EvalOutcome::ResetReady
+            }
+        }
+        RuleKind::VwapAbove => {
+            if quote.vwap <= 0.0 {
+                return EvalOutcome::NotMet;
+            }
+            if quote.price >= quote.vwap {
+                EvalOutcome::Triggered(format!(
+                    "现价 {:.dec$} 已站上分时均价线 VWAP {:.dec$} ({:+.2}%)",
+                    quote.price, quote.vwap, quote.change_pct
+                ))
+            } else if quote.price <= quote.vwap * 0.998 {
+                EvalOutcome::ResetReady
+            } else {
+                EvalOutcome::NotMet
+            }
+        }
+        RuleKind::VwapBelow => {
+            if quote.vwap <= 0.0 || quote.price <= 0.0 {
+                return EvalOutcome::NotMet;
+            }
+            if quote.price <= quote.vwap {
+                EvalOutcome::Triggered(format!(
+                    "现价 {:.dec$} 已跌破分时均价线 VWAP {:.dec$} ({:+.2}%)",
+                    quote.price, quote.vwap, quote.change_pct
+                ))
+            } else if quote.price >= quote.vwap * 1.002 {
+                EvalOutcome::ResetReady
+            } else {
+                EvalOutcome::NotMet
+            }
+        }
+        RuleKind::OpenGapUp => {
+            if quote.prev_close <= 0.0 || quote.open <= 0.0 {
+                return EvalOutcome::NotMet;
+            }
+            let gap = ((quote.open - quote.prev_close) / quote.prev_close) * 100.0;
+            if gap >= rule.threshold {
+                EvalOutcome::Triggered(format!(
+                    "今日大幅高开 {:+.2}% (>= {:+.2}%)，开盘 {:.dec$}，现价 {:.dec$}",
+                    gap, rule.threshold, quote.open, quote.price
+                ))
+            } else {
+                EvalOutcome::ResetReady
+            }
+        }
+        RuleKind::OpenGapDown => {
+            if quote.prev_close <= 0.0 || quote.open <= 0.0 {
+                return EvalOutcome::NotMet;
+            }
+            let gap = ((quote.open - quote.prev_close) / quote.prev_close) * 100.0;
+            let target = -rule.threshold.abs();
+            if gap <= target {
+                EvalOutcome::Triggered(format!(
+                    "今日大幅低开 {:+.2}% (<= {:+.2}%)，开盘 {:.dec$}，现价 {:.dec$}",
+                    gap, target, quote.open, quote.price
                 ))
             } else {
                 EvalOutcome::ResetReady
@@ -453,6 +528,7 @@ mod tests {
             open: prev,
             high: price.max(prev),
             low: price.min(prev),
+            vwap: price,
             change_amt: price - prev,
             change_pct: ((price - prev) / prev) * 100.0,
             volume: 10000,
@@ -589,5 +665,56 @@ mod tests {
         // Second evaluation immediately after should trigger 0 due to OncePerDay / Cooldown / CrossReset
         let (ev2, _) = engine.evaluate_batch(&[q], &rules, &[holding], &rb, &settings, t0 + 185_000);
         assert_eq!(ev2.len(), 0);
+    }
+
+    #[test]
+    fn test_vwap_open_gap_and_webhook_channels() {
+        let mut engine = AlertEngine::new();
+        let rb = RingBuffer::new();
+        let t0 = 1_700_000_000_000_i64;
+        let mut q = sample_quote("sz300750", 105.0, 100.0);
+        q.open = 104.0;
+        q.vwap = 103.0;
+
+        let mut settings = AppSettings::default();
+        settings.webhook.enabled = true;
+        settings.webhook.provider = "feishu".into();
+        settings.webhook.severities = vec![AlertSeverity::Important, AlertSeverity::Urgent];
+
+        let rules = vec![
+            AlertRule {
+                id: "r_vwap".into(),
+                symbol: "sz300750".into(),
+                name: "站上均价".into(),
+                dimension: RuleDimension::PriceThreshold,
+                kind: RuleKind::VwapAbove,
+                threshold: 0.0,
+                window_minutes: None,
+                trigger_mode: TriggerMode::OncePerDay,
+                cooldown_minutes: 5,
+                severity: AlertSeverity::Important,
+                enabled: true,
+                created_at: "".into(),
+            },
+            AlertRule {
+                id: "r_gap".into(),
+                symbol: "sz300750".into(),
+                name: "高开3%".into(),
+                dimension: RuleDimension::PriceThreshold,
+                kind: RuleKind::OpenGapUp,
+                threshold: 3.0,
+                window_minutes: None,
+                trigger_mode: TriggerMode::OncePerDay,
+                cooldown_minutes: 5,
+                severity: AlertSeverity::Urgent,
+                enabled: true,
+                created_at: "".into(),
+            },
+        ];
+
+        let (evs, _) = engine.evaluate_batch(&[q], &rules, &[], &rb, &settings, t0);
+        assert_eq!(evs.len(), 2);
+        assert!(evs[0].channels.contains(&"飞书".to_string()));
+        assert!(evs[1].channels.contains(&"飞书".to_string()));
     }
 }
